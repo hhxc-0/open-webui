@@ -3,18 +3,57 @@
 This repository is an Open WebUI fork. Use this guide when merging upstream so
 that upstream improvements and fork-specific features both survive.
 
+Use [FORK_FEATURES.md](FORK_FEATURES.md) as the inventory of behavior to preserve
+and as the source of focused merge checks. Follow the
+[fork feature documentation policy](FORK_FEATURE_POLICY.md) if the merge adds,
+changes, or retires a custom feature.
+
 ## Principles
 
 - Treat `HEAD` as the fork (`ours`) and `MERGE_HEAD` as Open WebUI upstream
   (`theirs`). Do not assume either side should win a whole conflict.
-- Preserve fork features unless the maintainer explicitly decides to retire
-  them. Current examples include native/external web-search modes, raw document
-  upload mode, thinking effort, Context view, and reference-chat folder view.
+- Preserve the behavior recorded in the fork inventory, not necessarily its
+  implementation. When upstream covers part or all of a listed feature, explain
+  the overlap and any behavior that would be lost. Ask the user whether to keep
+  only upstream and wait for explicit approval before removing the entry or
+  dropping the fork behavior.
 - Prefer upstream's newer surrounding structure and APIs, then reapply the
   fork-specific behavior at the appropriate integration point.
 - Ask the maintainer to choose when a conflict changes product behavior, data
   compatibility, security policy, or an intentionally customized translation.
-- Do not run `git merge --continue` or create a commit unless requested.
+- The agent may initiate a merge from `upstream/main` when working on an
+  upstream update, without asking for separate approval to start. Starting a
+  merge does not authorize committing, pushing, or dropping fork behavior.
+- Do not run `git merge --continue`, create a commit, or push unless requested.
+
+## Start a merge from upstream/main
+
+1. Check `git status`, confirm that the current branch is the intended fork
+   branch, and verify that `upstream` points to the intended Open WebUI
+   repository. If a merge is already in progress, inspect that merge instead of
+   starting another. If another Git operation is active or the worktree is not
+   clean, stop and ask how to proceed; do not stash, reset, or discard edits.
+2. Fetch upstream and record the exact `upstream/main` commit you intend to
+   merge. Review the feature inventory against that commit.
+
+   ```bash
+   git fetch upstream refs/heads/main:refs/remotes/upstream/main &&
+     upstream_target=$(git rev-parse --verify 'refs/remotes/upstream/main^{commit}') &&
+     printf '%s\n' "$upstream_target"
+   ```
+
+3. Start the merge using the recorded commit. Run this in the same shell after
+   the fetch and commit lookup succeed (or substitute the recorded commit ID).
+   Both flags are required: `--no-ff` prevents a fast-forward from moving the
+   branch tip, and `--no-commit` leaves the result uncommitted for review.
+
+   ```bash
+   git merge --no-ff --no-commit "$upstream_target"
+   ```
+
+4. Inspect `git status` afterward. If Git reports conflicts, follow the steps
+   below. If the branch is already up to date, there is no merge to continue.
+   Leave any merge result uncommitted unless the user requests completion.
 
 ## Before resolving
 
@@ -45,6 +84,25 @@ that upstream improvements and fork-specific features both survive.
    ```bash
    git diff --name-only --diff-filter=U > /tmp/openwebui-merge-conflicts.txt
    ```
+
+## Review the feature inventory against the merge target
+
+1. Compare each [inventory entry](FORK_FEATURES.md) with the exact upstream
+   commit being merged. Use upstream release notes to find likely changes, then
+   verify the code or run the focused check before marking a feature covered.
+2. Classify entries as **still fork-specific**, **partially covered**, or
+   **fully covered**. Record the remaining behavior and the relevant paths or
+   tests. If coverage is uncertain, keep the entry active and note what remains
+   unverified.
+3. Treat the inventory as a checklist even for files Git merges without a
+   conflict. Trace behavior across the UI, request assembly, provider routing,
+   automation defaults, and persistence where applicable.
+4. For each partially or fully covered feature, ask the user whether to switch
+   to upstream only. If approved, remove the entry from `FORK_FEATURES.md` first,
+   then keep only the upstream implementation for that feature. If approval is
+   declined or pending, keep the entry and preserve the fork behavior.
+5. Update the comparison baseline and record the user's decision and any
+   behavior intentionally dropped in the merge summary.
 
 ## Resolve one conflict deliberately
 
@@ -155,6 +213,11 @@ git diff --name-only --diff-filter=U
 git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- ':!node_modules' || true
 ```
 
+Run the focused checks in [FORK_FEATURES.md](FORK_FEATURES.md) for affected
+features, including any feature whose fork implementation was replaced. Report
+which checks ran, which passed, and which could not be run. Syntax checks do not
+establish behavioral equivalence.
+
 Also run focused Python compilation, JSON validation, and direct Svelte parsing
 for changed files. Run `npm run check` when practical, but record the result
 accurately: this fork may already have broad strict-typing failures. A
@@ -179,6 +242,12 @@ git ls-files -u                   # must be empty
 - [ ] `git diff --name-only --diff-filter=U` is empty.
 - [ ] No conflict markers remain.
 - [ ] Whitespace, Python, JSON, and Svelte parse checks pass for changed files.
+- [ ] Affected fork features were checked against the exact upstream target.
+- [ ] Each switch to upstream-only behavior was explicitly approved by the user,
+      and its inventory entry was removed before dropping the fork implementation.
+- [ ] Inventory entries and merge notes reflect preserved behavior, approved
+      upstream replacements, and any skipped or inconclusive checks.
+- [ ] Any new custom features are documented in `FORK_FEATURES.md`.
 - [ ] Project-wide validation results and any baseline failures are documented.
 - [ ] No merge commit was made unless explicitly requested.
 

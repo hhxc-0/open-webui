@@ -376,27 +376,6 @@ async def revoke_user_tokens(request, user_id: str):
     await disconnect_user_sessions(user_id)
 
 
-async def revoke_user_tokens(request, user_id: str):
-    """Reject every token already issued to a user. Requires Redis."""
-    redis = request.app.state.redis
-
-    if not redis:
-        log.warning(
-            'Cannot revoke tokens for user %s: Redis is not configured, existing sessions stay valid until expiry.',
-            user_id,
-        )
-        return
-
-    # The marker has to outlive every token it revokes, so it never expires when tokens do not
-    expires_delta = parse_duration(await Config.get('auth.jwt_expiry'))
-
-    await redis.set(
-        f'{REDIS_KEY_PREFIX}:auth:user:{user_id}:revoked_at',
-        str(int(datetime.now(UTC).timestamp())),
-        ex=int(expires_delta.total_seconds()) if expires_delta else None,
-    )
-
-
 def extract_token_from_auth_header(auth_header: str):
     return auth_header[len('Bearer ') :]
 
@@ -743,6 +722,8 @@ async def create_session_response(
         raise HTTPException(409, 'Authentication changed. Please sign in again.')
     if is_mfa_required(source, await get_mfa_config()) and not mfa_verified:
         raise HTTPException(401, 'Authenticator verification is required.')
+    # Scope-backed, so outer middleware (audit) can reuse the resolved user
+    request.state.user = user
     expires_delta = parse_duration(await Config.get('auth.jwt_expiry'))
     expires_at = int(time.time()) + int(expires_delta.total_seconds()) if expires_delta else None
     token = create_token(
