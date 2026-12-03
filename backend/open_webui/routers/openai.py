@@ -48,6 +48,7 @@ from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import strip_provider_model_prefix
+from open_webui.utils.openai_rate_limit import post_model_request, rate_limit_headers
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
     apply_system_prompt_to_body,
@@ -1751,8 +1752,11 @@ async def generate_chat_completion(
     try:
         session = session or await get_session()
 
-        r = await session.request(
-            method='POST',
+        r = await post_model_request(
+            session,
+            request,
+            url,
+            enabled=relay is None,
             url=request_url,
             data=payload,
             headers=headers,
@@ -1767,7 +1771,7 @@ async def generate_chat_completion(
             # read the body and return a proper error response instead of
             # streaming the error back (which hides the error from logs).
             if r.status >= 400:
-                retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
+                retry_headers = rate_limit_headers(r.headers)
                 error_body = await r.text()
                 log.error(
                     'Provider returned HTTP %d with SSE content-type: %s',
@@ -1818,7 +1822,7 @@ async def generate_chat_completion(
                 response = await r.text()
 
             if r.status >= 400:
-                retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
+                retry_headers = rate_limit_headers(r.headers)
                 await publish_model_provider_request_failed(
                     request,
                     actor=user,
@@ -1839,6 +1843,8 @@ async def generate_chat_completion(
                 response = convert_responses_result(response)
 
             return response
+    except HTTPException:
+        raise
     except Exception as e:
         log.exception(e)
 
@@ -1908,8 +1914,10 @@ async def embeddings(request: Request, form_data: dict, user):
 
     try:
         session = await get_session()
-        r = await session.request(
-            method='POST',
+        r = await post_model_request(
+            session,
+            request,
+            url,
             url=embeddings_url,
             data=body,
             headers=headers,
@@ -1932,7 +1940,7 @@ async def embeddings(request: Request, form_data: dict, user):
                 response_data = await r.text()
 
             if r.status >= 400:
-                retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
+                retry_headers = rate_limit_headers(r.headers)
                 await publish_model_provider_request_failed(
                     request,
                     actor=user,
@@ -1949,6 +1957,8 @@ async def embeddings(request: Request, form_data: dict, user):
                     return PlainTextResponse(status_code=r.status, content=response_data, headers=retry_headers)
 
             return response_data
+    except HTTPException:
+        raise
     except Exception as e:
         log.exception(e)
         raise HTTPException(
@@ -2037,8 +2047,10 @@ async def responses(
             request_url = f'{url}/responses'
 
         session = await get_session()
-        r = await session.request(
-            method='POST',
+        r = await post_model_request(
+            session,
+            request,
+            url,
             url=request_url,
             data=body,
             headers=headers,
@@ -2062,7 +2074,7 @@ async def responses(
                 response_data = await r.text()
 
             if r.status >= 400:
-                retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
+                retry_headers = rate_limit_headers(r.headers)
                 await publish_model_provider_request_failed(
                     request,
                     actor=user,

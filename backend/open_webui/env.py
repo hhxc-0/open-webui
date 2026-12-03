@@ -882,6 +882,21 @@ BYPASS_PYDUB_PREPROCESSING = USE_SLIM or os.getenv('BYPASS_PYDUB_PREPROCESSING',
 # compatible APIs for endpoints not natively handled by Open WebUI.
 ENABLE_OPENAI_API_PASSTHROUGH = os.getenv('ENABLE_OPENAI_API_PASSTHROUGH', 'False').lower() == 'true'
 
+# Operator-only outbound OpenAI-compatible model request pacing (not an inbound user limit).
+ENABLE_OPENAI_RATE_LIMIT_HANDLING = os.getenv('ENABLE_OPENAI_RATE_LIMIT_HANDLING', 'true').lower() == 'true'
+
+
+def _bounded_int_env(name: str, default: int, maximum: int) -> int:
+    try:
+        return min(max(0, int(os.getenv(name) or default)), maximum)
+    except ValueError:
+        return default
+
+
+OPENAI_RATE_LIMIT_MAX_RETRIES = _bounded_int_env('OPENAI_RATE_LIMIT_MAX_RETRIES', 2, 5)
+OPENAI_RATE_LIMIT_MAX_WAIT = _bounded_int_env('OPENAI_RATE_LIMIT_MAX_WAIT', 30, 300)
+OPENAI_RATE_LIMIT_RPM = _bounded_int_env('OPENAI_RATE_LIMIT_RPM', 0, 60_000)
+
 WEBUI_AUTH_SIGNOUT_REDIRECT_URL = os.getenv('WEBUI_AUTH_SIGNOUT_REDIRECT_URL', None)
 
 # OAUTH Configuration
