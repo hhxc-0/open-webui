@@ -44,6 +44,7 @@
 	import AdminGeneral from '$lib/components/admin/Settings/General.svelte';
 	import AdminAuthentication from '$lib/components/admin/Settings/Authentication.svelte';
 	import AdminConnections from '$lib/components/admin/Settings/Connections.svelte';
+	import AdminApiKeys from '$lib/components/admin/Settings/ApiKeys.svelte';
 	import AdminModels from '$lib/components/admin/Settings/Models.svelte';
 	import AdminSubagents from '$lib/components/admin/Settings/Subagents.svelte';
 	import AdminAnalytics from '$lib/components/admin/Analytics.svelte';
@@ -157,6 +158,7 @@
 		'admin:general': $i18n.t('System'),
 		'admin:authentication': $i18n.t('System'),
 		'admin:interface': $i18n.t('System'),
+		'admin:api-keys': $i18n.t('AI'),
 		'admin:connections': $i18n.t('AI'),
 		'admin:models': $i18n.t('AI'),
 		'admin:subagents': $i18n.t('AI'),
@@ -276,6 +278,12 @@
 			titleKey: 'settings.admin.interface.title',
 			title: $i18n.t('settings.admin.interface.title'),
 			searchPrefixes: ['settings.admin.interface.', 'settings.personal.general.parameters.']
+		},
+		{
+			id: 'admin:api-keys',
+			titleKey: 'API Keys',
+			title: $i18n.t('API Keys'),
+			searchPrefixes: ['API Keys']
 		},
 		{
 			id: 'admin:connections',
@@ -852,6 +860,8 @@
 				<AdminGeneral saveHandler={adminConfigSaveHandler} />
 			{:else if selectedTab === 'admin:authentication'}
 				<AdminAuthentication />
+			{:else if selectedTab === 'admin:api-keys'}
+				<AdminApiKeys />
 			{:else if selectedTab === 'admin:connections'}
 				<AdminConnections
 					on:save={() => {

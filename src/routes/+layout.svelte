@@ -503,6 +503,13 @@
 		const type = event?.data?.type ?? null;
 		const data = event?.data?.data ?? null;
 
+		if (type === 'chat:api_key_pool:paused') {
+			if ($isLastActiveTab || isTemporaryChat) {
+				toast.warning($i18n.t('OpenAI usage refresh paused for one hour. You can keep chatting.'));
+			}
+			return;
+		}
+
 		// Calendar alerts are not chat-scoped, handle before chat_id checks
 		if (type === 'calendar:alert' && data) {
 			const timeStr =

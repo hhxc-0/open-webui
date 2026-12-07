@@ -5,6 +5,7 @@
 	import { stopTasksByChatId } from '$lib/apis';
 	import { deleteChatById, getChatChildren, type ChatChild } from '$lib/apis/chats';
 	import { formatElapsedShort } from '$lib/utils';
+	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import type { AppLayoutContext } from '$lib/types';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -17,6 +18,7 @@
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	export let chatId: string;
+	export let statusModelIds: string[] = [];
 	export let contextUsage: any = null;
 	export let queuedCount = 0;
 	export let taskCount = 0;
@@ -37,6 +39,7 @@
 
 	const load = async () => {
 		const id = chatId;
+		if (!id || isTemporaryChatId(id)) return;
 		const result = await getChatChildren(localStorage.token, id).catch(() => null);
 		if (result && id === chatId) children = result;
 	};
@@ -139,6 +142,8 @@
 			{queuedCount}
 			{taskCount}
 			{chatId}
+			{statusModelIds}
+			active={show}
 			onCompact={onCompact &&
 				(() => {
 					show = false;

@@ -7,6 +7,7 @@
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
 	import Cog6 from '$lib/components/icons/Cog6.svelte';
 	import AddConnectionModal from '$lib/components/AddConnectionModal.svelte';
+	import type { KeyPool } from '$lib/apis/openai/keyPools';
 
 	import { connect } from 'socket.io-client';
 
@@ -18,12 +19,14 @@
 	export let url = '';
 	export let key = '';
 	export let config = {};
+	export let keyPools: Pick<KeyPool, 'id' | 'name'>[] = [];
 
 	let showConfigModal = false;
 </script>
 
 <AddConnectionModal
 	edit
+	{keyPools}
 	bind:show={showConfigModal}
 	connection={{
 		url,

@@ -4266,6 +4266,9 @@ async def non_streaming_chat_response_handler(response, ctx):
                             }
                         )
 
+                    has_tool_calls = bool(tool_calls) or any(
+                        item.get('type') == 'function_call' for item in response_output
+                    )
                     if continuing:
                         message = ctx.get('assistant_message') or {}
                         previous = message.get('output') or []
@@ -4336,6 +4339,13 @@ async def non_streaming_chat_response_handler(response, ctx):
                             },
                         )
 
+                    if (
+                        (key_pool_turn := ctx.get('key_pool_turn'))
+                        and 'error' not in response_data
+                        and finish_reason not in ('tool_calls', 'function_call', 'error', 'failed')
+                        and not has_tool_calls
+                    ):
+                        key_pool_turn.finished()
                     await publish_chat_finished_event(request, user, metadata, title, content, response_output)
 
                     ctx['assistant_message'] = {
@@ -4769,6 +4779,8 @@ async def streaming_chat_response_handler(response, ctx):
 
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
+            provider_reply_succeeded = False
+            provider_reply_failed = False
             last_response_id = None
 
             def is_message_continuation() -> bool:
@@ -4840,6 +4852,8 @@ async def streaming_chat_response_handler(response, ctx):
                 return error if isinstance(error, (str, dict)) else str(error)
 
             async def emit_message_error(error_content):
+                nonlocal provider_reply_failed
+                provider_reply_failed = True
                 if save_to_chat:
                     await Chats.upsert_message_to_chat_by_id_and_message_id(
                         metadata['chat_id'],
@@ -4911,6 +4925,7 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal usage
                     nonlocal current_usage
                     nonlocal finish_reason
+                    nonlocal provider_reply_succeeded, provider_reply_failed
                     nonlocal output
                     nonlocal prior_output
                     nonlocal last_response_id
@@ -4918,6 +4933,8 @@ async def streaming_chat_response_handler(response, ctx):
 
                     response_tool_calls = []
                     finish_reason = None
+                    provider_reply_succeeded = False
+                    saw_done = False
                     prior_usage = usage
                     current_usage = {}
                     form_data['model'] = current_form_data['model']
@@ -5042,6 +5059,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 raw_obj = JSONCodec.loads(data)
                                 raw_error = raw_obj.get('error') if isinstance(raw_obj, dict) else None
                                 if raw_error:
+                                    provider_reply_failed = True
                                     if save_to_chat:
                                         try:
                                             await Chats.upsert_message_to_chat_by_id_and_message_id(
@@ -5101,6 +5119,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     response_data_type = data.get('type', '')
                                     if response_data_type in {'response.incomplete', 'response.failed', 'error'}:
                                         finish_reason = 'incomplete'
+                                        provider_reply_failed |= response_data_type != 'response.incomplete'
                                     elif response_data_type == 'response.completed':
                                         finish_reason = data.get('response', {}).get('status', 'completed')
                                     response_data_is_delta = response_data_type.endswith('.delta')
@@ -5159,6 +5178,7 @@ async def streaming_chat_response_handler(response, ctx):
                                             response_metadata['usage'] = usage
 
                                         if response_metadata.get('error'):
+                                            provider_reply_failed = True
                                             log.error(
                                                 'Provider returned error (streaming): %s', response_metadata['error']
                                             )
@@ -5211,6 +5231,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     if not choices:
                                         error = data.get('error', {})
                                         if error:
+                                            provider_reply_failed = True
                                             log.error('Provider returned error (streaming): %s', error)
                                             if save_to_chat:
                                                 try:
@@ -5742,9 +5763,8 @@ async def streaming_chat_response_handler(response, ctx):
                         except (asyncio.CancelledError, KeyboardInterrupt):
                             raise
                         except Exception as e:
-                            done = 'data: [DONE]' in line
-                            if done:
-                                pass
+                            if data == '[DONE]':
+                                saw_done = True
                             else:
                                 log.debug('Error: %s', e)
                                 stream_size = 0
@@ -5828,6 +5848,11 @@ async def streaming_chat_response_handler(response, ctx):
                                 }
                             )
 
+                    provider_reply_succeeded = (
+                        (saw_done or bool(finish_reason))
+                        and finish_reason not in ('tool_calls', 'function_call', 'error', 'failed')
+                        and not response_tool_calls
+                    )
                     if response_tool_calls:
                         for tc in response_tool_calls:
                             call_id = tc.get('id', '')
@@ -6388,11 +6413,13 @@ async def streaming_chat_response_handler(response, ctx):
                             new_form_data = final_answer_payload(new_form_data)
                         new_form_data = normalize_messages_for_model(new_form_data)
 
+                        provider_reply_succeeded = False
                         res = await generate_chat_completion(
                             request,
                             new_form_data,
                             user,
                             bypass_system_prompt=True,
+                            key_pool_turn=ctx.get('key_pool_turn'),
                         )
 
                         if isinstance(res, StreamingResponse):
@@ -6595,11 +6622,13 @@ async def streaming_chat_response_handler(response, ctx):
 
                             new_form_data = normalize_messages_for_model(new_form_data)
 
+                            provider_reply_succeeded = False
                             res = await generate_chat_completion(
                                 request,
                                 new_form_data,
                                 user,
                                 bypass_system_prompt=True,
+                                key_pool_turn=ctx.get('key_pool_turn'),
                             )
 
                             if isinstance(res, StreamingResponse):
@@ -6668,6 +6697,12 @@ async def streaming_chat_response_handler(response, ctx):
                         'data': data,
                     }
                 )
+                if (
+                    provider_reply_succeeded
+                    and not provider_reply_failed
+                    and (key_pool_turn := ctx.get('key_pool_turn'))
+                ):
+                    key_pool_turn.finished()
 
                 ctx['assistant_message'] = {
                     'content': get_output_text(current_output)

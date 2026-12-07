@@ -172,6 +172,7 @@
 	export let statusHandler: Function = () => {};
 	export let forkHandler: Function = () => {};
 	export let chatId = '';
+	export let statusModelIds: string[] = [];
 	export let inputId = 'chat-input';
 	export let messagesContainerId = 'messages-container';
 	export let onTemporaryChange: ((value: boolean) => void) | null = null;
@@ -347,6 +348,8 @@
 	let showInputMenu = false;
 	let inputMenuTab = '';
 	let inputMenuCloseOnOutsideClick = true;
+
+	$: if (!history?.currentId) showStatusPanel = false;
 
 	$: if (!showValvesModal) {
 		inputMenuCloseOnOutsideClick = true;
@@ -2238,6 +2241,7 @@
 										queuedCount={messageQueue.length}
 										taskCount={chatTasks.length}
 										{chatId}
+										{statusModelIds}
 									/>
 								</div>
 							</div>

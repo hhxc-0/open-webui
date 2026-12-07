@@ -4626,7 +4626,12 @@
 			($user?.permissions?.chat?.export ?? true));
 	// Renaming hides the menu, like the tab's close button.
 	$: chatMenu = showChatMenu && !editingTitle ? renderChatMenu : undefined;
-	$: chatStatus = showChatMenu && !$temporaryChat && !isShared ? renderChatStatus : undefined;
+	$: chatStatus =
+		!loading && !isShared && !!$chatId && !!history.currentId ? renderChatStatus : undefined;
+	$: statusReply = history.currentId ? history.messages[history.currentId] : undefined;
+	$: statusModelIds = selectedModelIds.map((id) =>
+		id === statusReply?.model ? (statusReply.selectedModelId ?? id) : id
+	);
 	$: if (embedded && tabbed) tabActions = chatMenu;
 
 	export const getOverview = () => ({ history, chatUser: chatOwner, showMessage });
@@ -6151,6 +6156,7 @@
 {#snippet renderChatStatus()}
 	<ChatStatus
 		chatId={$chatId}
+		{statusModelIds}
 		{contextUsage}
 		queuedCount={messageQueue.length}
 		taskCount={chatTasks.length}
@@ -6617,6 +6623,7 @@
 										callEnabled={!isShared}
 										bind:this={messageInput}
 										history={inputHistory}
+										{statusModelIds}
 										{taskIds}
 										bind:selectedModels
 										onModelSelect={saveControls}
@@ -6760,6 +6767,7 @@
 										callEnabled={!isShared}
 										bind:this={messageInput}
 										history={inputHistory}
+										{statusModelIds}
 										{taskIds}
 										bind:selectedModels
 										onModelSelect={saveControls}

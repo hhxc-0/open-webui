@@ -256,6 +256,7 @@ from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.json_response import apply_orjson_http_json
 from open_webui.utils.logger import start_logger
+from open_webui.utils.openai_key_pools import ChatKeyPoolTurn, RefreshListener
 from open_webui.utils.middleware import (
     background_tasks_handler,
     build_chat_response_context,
@@ -1849,7 +1850,17 @@ async def chat_completion(
                     except Exception as e:
                         log.debug('Failed to persist enriched context: %s', e)
 
-                response = await chat_completion_handler(request, form_data, user)
+                key_pool_turn = None
+                chat_id = metadata.get('chat_id')
+                if (
+                    (is_saved_chat_id(chat_id) or is_temporary_chat_id(chat_id))
+                    and metadata.get('message_id')
+                    and not (metadata.get('automation_id') or metadata.get('internal'))
+                ):
+                    emitter = await get_event_emitter(metadata, update_db=False)
+                    listener = RefreshListener(user.id, chat_id, emitter) if emitter else None
+                    key_pool_turn = ChatKeyPoolTurn(chat_id, request.app.state.redis, listener)
+                response = await chat_completion_handler(request, form_data, user, key_pool_turn=key_pool_turn)
 
                 if isinstance(response, Response) and response.status_code >= 400:
                     error_detail = get_response_error_detail(response)
@@ -1862,6 +1873,7 @@ async def chat_completion(
                 else:
                     ctx.update(form_data=form_data, metadata=metadata, events=events)
 
+                ctx['key_pool_turn'] = key_pool_turn
                 return await process_chat_response(response, ctx)
             except asyncio.CancelledError:
                 log.info('Chat processing was cancelled')

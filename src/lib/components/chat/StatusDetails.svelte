@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getContext } from 'svelte';
 	import { copyToClipboard } from '$lib/utils';
+	import KeyPoolStatus from './KeyPoolStatus.svelte';
 
 	const i18n = getContext<any>('i18n');
 
@@ -8,6 +9,8 @@
 	export let queuedCount = 0;
 	export let taskCount = 0;
 	export let chatId = '';
+	export let statusModelIds: string[] = [];
+	export let active = true;
 	export let onCompact: (() => void) | undefined = undefined;
 
 	let copied = false;
@@ -105,3 +108,5 @@
 		</div>
 	{/if}
 </div>
+
+<KeyPoolStatus {chatId} modelIds={statusModelIds} {active} />

@@ -6,6 +6,7 @@
 
 	import { getOllamaConfig, updateOllamaConfig } from '$lib/apis/ollama';
 	import { getOpenAIConfig, updateOpenAIConfig, getOpenAIModels } from '$lib/apis/openai';
+	import { getKeyPoolOptions, type KeyPool } from '$lib/apis/openai/keyPools';
 	import { getModels as _getModels, getBackendConfig } from '$lib/apis';
 	import { getConnectionsConfig, setConnectionsConfig } from '$lib/apis/configs';
 
@@ -45,6 +46,7 @@
 
 	let pipelineUrls: Record<string, boolean> = {};
 	let showAddOpenAIConnectionModal = false;
+	let keyPools: Pick<KeyPool, 'id' | 'name'>[] = [];
 	let showAddOllamaConnectionModal = false;
 	let modelListRefreshing = false;
 
@@ -149,6 +151,9 @@
 	};
 
 	onMount(async () => {
+		getKeyPoolOptions(localStorage.token)
+			.then((pools) => (keyPools = pools))
+			.catch((error) => toast.error(String(error)));
 		if ($user?.role === 'admin') {
 			let ollamaConfig: any = {};
 			let openaiConfig: any = {};
@@ -217,6 +222,7 @@
 </script>
 
 <AddConnectionModal
+	{keyPools}
 	bind:show={showAddOpenAIConnectionModal}
 	onSubmit={addOpenAIConnectionHandler}
 />
@@ -269,6 +275,7 @@
 						<div class="flex flex-col gap-1.5">
 							{#each OPENAI_API_BASE_URLS as url, idx}
 								<OpenAIConnection
+									{keyPools}
 									bind:url={OPENAI_API_BASE_URLS[idx]}
 									bind:key={OPENAI_API_KEYS[idx]}
 									bind:config={OPENAI_API_CONFIGS[idx]}

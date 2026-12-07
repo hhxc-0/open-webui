@@ -11,6 +11,7 @@
 	import Minus from '$lib/components/icons/Minus.svelte';
 	import PencilSolid from '$lib/components/icons/PencilSolid.svelte';
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
+	import type { KeyPool } from '$lib/apis/openai/keyPools';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
@@ -29,9 +30,12 @@
 	export let ollama = false;
 
 	export let connection: any = null;
+	export let keyPools: Pick<KeyPool, 'id' | 'name'>[] = [];
 
 	let url = '';
 	let key = '';
+	let keySource = 'direct';
+	let keyPoolId = '';
 	let auth_type = 'bearer';
 	let forwardCookies = false;
 
@@ -103,6 +107,10 @@
 	};
 
 	const verifyOpenAIHandler = async () => {
+		if (keySource === 'pool' && !keyPoolId) {
+			toast.error($i18n.t('Select an API key pool'));
+			return;
+		}
 		availableModelIds = [];
 		// remove trailing slash from url
 		url = url.replace(/\/$/, '');
@@ -128,6 +136,7 @@
 			key,
 			config: {
 				auth_type,
+				...(keySource === 'pool' ? { key_pool_id: keyPoolId } : {}),
 				...(!ollama ? { forward_cookies: forwardCookies } : {}),
 				...(provider ? { provider } : {}),
 				...(azure ? { azure: true } : {}),
@@ -180,6 +189,11 @@
 	const submitHandler = async () => {
 		loading = true;
 
+		if (keySource === 'pool' && !keyPoolId) {
+			loading = false;
+			toast.error($i18n.t('Select an API key pool'));
+			return;
+		}
 		if (!ollama && !url) {
 			loading = false;
 			toast.error($i18n.t('URL is required'));
@@ -195,7 +209,7 @@
 				return;
 			}
 
-			if (!key && auth_type === 'bearer') {
+			if (!key && auth_type === 'bearer' && keySource === 'direct') {
 				loading = false;
 
 				toast.error($i18n.t('Key is required'));
@@ -237,6 +251,7 @@
 				model_ids: modelIds,
 				connection_type: connectionType,
 				auth_type,
+				...(keySource === 'pool' ? { key_pool_id: keyPoolId } : {}),
 				...(!ollama ? { forward_cookies: forwardCookies } : {}),
 				headers: headers ? JSON.parse(headers) : undefined,
 				passthrough_params: parsePassthroughParams(passthroughParams),
@@ -254,6 +269,8 @@
 
 		url = '';
 		key = '';
+		keySource = 'direct';
+		keyPoolId = '';
 		auth_type = 'bearer';
 		forwardCookies = false;
 		prefixId = '';
@@ -271,6 +288,8 @@
 
 	const init = () => {
 		availableModelIds = [];
+		keyPoolId = connection?.config?.key_pool_id ?? '';
+		keySource = keyPoolId ? 'pool' : 'direct';
 		forwardCookies = connection?.config?.forward_cookies ?? false;
 		if (connection) {
 			url = connection.url;
@@ -448,10 +467,42 @@
 							</div>
 						</div>
 
+						{#if !ollama}
+							<div class="mt-2 flex flex-wrap gap-2">
+								<label class="flex flex-col text-xs text-base-500">
+									<span>{$i18n.t('Chat API key source')}</span>
+									<select
+										class={`text-sm text-base-1000 dark:text-base-0 ${selectClass}`}
+										bind:value={keySource}
+									>
+										<option value="direct">{$i18n.t('Direct key')}</option>
+										<option value="pool">{$i18n.t('API key pool')}</option>
+									</select>
+								</label>
+								{#if keySource === 'pool'}
+									<label class="flex min-w-0 flex-1 flex-col text-xs text-base-500">
+										<span>{$i18n.t('API key pool')}</span>
+										<select
+											class={`text-sm ${selectClass} ${keyPoolId ? 'text-base-1000 dark:text-base-0' : ''}`}
+											bind:value={keyPoolId}
+											required
+										>
+											<option value="">{$i18n.t('Select an API key pool')}</option>
+											{#each keyPools as pool (pool.id)}
+												<option value={pool.id}>{pool.name}</option>
+											{/each}
+										</select>
+									</label>
+								{/if}
+							</div>
+						{/if}
+
 						<div class="flex gap-2 mt-2">
 							<div class="flex flex-col w-full">
 								<label for="select-bearer-or-session" class={`text-xs text-base-500`}
-									>{$i18n.t('Auth')}</label
+									>{keySource === 'pool'
+										? $i18n.t('Direct authentication outside chat')
+										: $i18n.t('Auth')}</label
 								>
 
 								<div class="flex gap-2">

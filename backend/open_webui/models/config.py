@@ -52,6 +52,7 @@ API_CONFIG_FIELDS = (
     'headers',
     'azure',
     'api_type',
+    'key_pool_id',
     'api_version',
     'extra_params',
     'passthrough_params',

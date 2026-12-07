@@ -16,11 +16,10 @@ from fastapi.responses import (
     FileResponse,
     JSONResponse,
     PlainTextResponse,
+    Response,
     StreamingResponse,
 )
-from open_webui.config import (
-    CACHE_DIR,
-)
+from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, CACHE_DIR
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_SSL,
@@ -34,9 +33,12 @@ from open_webui.env import (
 from open_webui.events import EVENTS, publish_event, publish_model_provider_request_failed
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
+from open_webui.models.openai_key_pools import CONFIG_KEY as KEY_POOLS_CONFIG_KEY
+from open_webui.models.openai_key_pools import KeyPool, NonEmpty, get_key_pools
 from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
@@ -44,10 +46,20 @@ from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, 
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.aws import sign_aws_request
+from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import strip_provider_model_prefix
+from open_webui.utils.openai_key_pools import (
+    OPENAI_URL,
+    REFRESH_BUDGET,
+    AdminAPIError,
+    ChatKeyPoolTurn,
+    get_pool_status,
+    list_active_projects,
+    verify_admin_project,
+)
 from open_webui.utils.openai_rate_limit import post_model_request, rate_limit_headers
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
@@ -60,7 +72,7 @@ from open_webui.utils.session_pool import (
     get_session,
     stream_wrapper,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -130,6 +142,9 @@ async def get_models_request(
 ):
     if is_anthropic_url(url):
         return await get_anthropic_models(url, key, user=user)
+    if config and config.get('key_pool_id') and (config.get('azure') or config.get('provider') == 'azure'):
+        config = {**config, 'headers': {**(config.get('headers') or {}), 'api-key': key}}
+        return await send_get_request(request, azure_models_url(url, config), key, user=user, config=config)
     return await send_get_request(request, f'{url}/models', key, user=user, config=config)
 
 
@@ -255,9 +270,23 @@ async def normalize_openai_api_keys(api_base_urls: list[str], api_keys: list[str
 async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     _, api_base_urls, api_keys, api_configs = await get_openai_runtime_config()
     url = api_base_urls[idx]
-    key = api_keys[idx]
+    key = api_keys[idx] if idx < len(api_keys) else ''
     api_config = api_configs.get(str(idx), api_configs.get(url, {}))
     return url, key, api_config
+
+
+def key_pool_auth(config: dict) -> dict:
+    headers = {name: value for name, value in (config.get('headers') or {}).items() if name.lower() != 'authorization'}
+    return {**config, 'auth_type': 'bearer', 'headers': headers}
+
+
+def discovery_credentials(key: str, config: dict, pools: dict[str, KeyPool]) -> tuple[str, dict]:
+    pool_id = config.get('key_pool_id')
+    if not pool_id:
+        return key, config
+    if pool_id not in pools:
+        raise HTTPException(status_code=503, detail='OpenAI API key pool is unavailable')
+    return pools[pool_id].protected_key, key_pool_auth(config)
 
 
 @cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
@@ -514,7 +543,7 @@ class OpenAIConfigForm(BaseModel):
     ENABLE_OPENAI_API: bool | None = None
     OPENAI_API_BASE_URLS: list[str]
     OPENAI_API_KEYS: list[str]
-    OPENAI_API_CONFIGS: dict
+    OPENAI_API_CONFIGS: dict[str, dict]
 
 
 @router.post('/config/update')
@@ -528,6 +557,9 @@ async def update_config(request: Request, form_data: OpenAIConfigForm, user=Depe
 
     valid_keys = set(map(str, range(len(form_data.OPENAI_API_BASE_URLS))))
     api_configs = {key: value for key, value in form_data.OPENAI_API_CONFIGS.items() if key in valid_keys}
+    pool_ids = {config['key_pool_id'] for config in api_configs.values() if config.get('key_pool_id')}
+    if pool_ids and not pool_ids.issubset(await get_key_pools()):
+        raise HTTPException(status_code=400, detail='OpenAI API key pool was not found')
 
     await Config.upsert(
         {
@@ -648,6 +680,7 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
     if num_keys != num_urls:
         api_keys = await normalize_openai_api_keys(api_base_urls, api_keys)
 
+    pools = await get_key_pools() if any(config.get('key_pool_id') for config in api_configs.values()) else {}
     request_tasks = []
     for idx, url in enumerate(api_base_urls):
         if (str(idx) not in api_configs) and (url not in api_configs):  # Legacy support
@@ -663,7 +696,11 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
 
             if enable:
                 if len(model_ids) == 0:
-                    request_tasks.append(get_models_request(request, url, api_keys[idx], user=user, config=api_config))
+                    if api_config.get('key_pool_id') and api_config['key_pool_id'] not in pools:
+                        request_tasks.append(asyncio.sleep(0, None))
+                    else:
+                        key, config = discovery_credentials(api_keys[idx], api_config, pools)
+                        request_tasks.append(get_models_request(request, url, key, user=user, config=config))
                 else:
                     model_list = {
                         'object': 'list',
@@ -844,6 +881,8 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
         models = await get_all_models(request, user=user)
     else:
         url, key, api_config = await get_openai_connection(url_idx)
+        if api_config.get('key_pool_id'):
+            key, api_config = discovery_credentials(key, api_config, await get_key_pools())
 
         r = None
         async with aiohttp.ClientSession(
@@ -1030,6 +1069,13 @@ class ConnectionVerificationForm(BaseModel):
     config: dict | None = None
 
 
+def azure_models_url(url: str, config: dict) -> str:
+    if re.search(r'/openai/v1(?:/|$)', url):
+        return f'{url.rstrip("/")}/models'
+    api_version = config.get('api_version') or '2023-03-15-preview'
+    return f'{url}/openai/models?api-version={api_version}'
+
+
 @router.post('/verify')
 async def verify_connection(
     request: Request,
@@ -1037,10 +1083,157 @@ async def verify_connection(
     user=Depends(get_admin_user),
 ):
     url = form_data.url
-    key = form_data.key
-
     api_config = form_data.config or {}
+    key, api_config = discovery_credentials(
+        form_data.key, api_config, await get_key_pools() if api_config.get('key_pool_id') else {}
+    )
+    return await verify_provider_key(request, user, url, key, api_config)
 
+
+@router.get('/key-pools')
+async def list_key_pools(user=Depends(get_admin_user)):
+    return list((await get_key_pools()).values())
+
+
+@router.get('/key-pools/options')
+async def key_pool_options(user=Depends(get_admin_user)):
+    return [{'id': pool.id, 'name': pool.name} for pool in (await get_key_pools()).values()]
+
+
+@router.put('/key-pools')
+async def save_key_pools(request: Request, pools: list[KeyPool], user=Depends(get_admin_user)):
+    pool_ids = {str(pool.id) for pool in pools}
+    if len(pool_ids) != len(pools):
+        raise HTTPException(status_code=400, detail='API key pool IDs must be unique')
+    _, _, _, configs = await get_openai_runtime_config()
+    if any(config.get('key_pool_id') and config['key_pool_id'] not in pool_ids for config in configs.values()):
+        raise HTTPException(status_code=409, detail='Detach the API key pool from its connections before removing it')
+    await Config.upsert({KEY_POOLS_CONFIG_KEY: [pool.model_dump(mode='json') for pool in pools]})
+    await clear_models_cache(request)
+    return pools
+
+
+class ProjectListForm(BaseModel):
+    admin_key: NonEmpty = Field(repr=False)
+
+
+class ProjectVerificationForm(ProjectListForm):
+    project_id: NonEmpty
+
+
+def project_api_http_error(error: Exception) -> HTTPException:
+    if isinstance(error, AdminAPIError) and 400 <= error.status < 500:
+        return HTTPException(error.status, 'OpenAI denied the Admin API request')
+    return HTTPException(502, 'Could not reach the OpenAI Admin API')
+
+
+@router.post('/key-pools/projects')
+async def key_pool_projects(form: ProjectListForm, user=Depends(get_admin_user)):
+    try:
+        async with asyncio.timeout(REFRESH_BUDGET):
+            return await list_active_projects(form.admin_key)
+    except (AdminAPIError, aiohttp.ClientError, TimeoutError, TypeError, ValueError, KeyError) as error:
+        raise project_api_http_error(error) from None
+
+
+@router.post('/key-pools/verify-project')
+async def key_pool_verify_project(form: ProjectVerificationForm, user=Depends(get_admin_user)):
+    try:
+        async with asyncio.timeout(REFRESH_BUDGET):
+            active = await verify_admin_project(form.admin_key, form.project_id)
+    except (AdminAPIError, aiohttp.ClientError, TimeoutError, TypeError, ValueError, KeyError) as error:
+        raise project_api_http_error(error) from None
+    if not active:
+        raise HTTPException(400, 'Select an active OpenAI project')
+    return {'verified': True}
+
+
+class PoolKeyVerificationForm(BaseModel):
+    key: NonEmpty = Field(repr=False)
+    connection_index: int | None = Field(default=None, ge=0)
+
+
+@router.post('/key-pools/verify-key')
+async def key_pool_verify_key(request: Request, form: PoolKeyVerificationForm, user=Depends(get_admin_user)):
+    url, config = OPENAI_URL, {}
+    if form.connection_index is not None:
+        try:
+            url, _, config = await get_openai_connection(form.connection_index)
+        except IndexError:
+            raise HTTPException(404, 'OpenAI connection was not found') from None
+    result = await verify_provider_key(request, user, url, form.key, key_pool_auth(config))
+    if isinstance(result, Response):
+        raise HTTPException(result.status_code, 'The connection rejected this API key')
+    return {'verified': True}
+
+
+class KeyPoolStatusForm(BaseModel):
+    chat_id: str = ''
+    model_ids: list[str] = Field(max_length=32)
+
+
+@router.post('/key-pools/status')
+async def key_pool_status(request: Request, form: KeyPoolStatusForm, user=Depends(get_verified_user)):
+    from open_webui.utils.chat import get_temporary_chat
+    from open_webui.utils.models import check_model_access
+
+    redis = request.app.state.redis
+    if is_temporary_chat_id(form.chat_id):
+        session = await get_temporary_chat(redis, form.chat_id)
+        if not session or session['user_id'] != user.id:
+            raise HTTPException(404, 'Chat not found')
+    elif form.chat_id and (
+        not is_saved_chat_id(form.chat_id) or not await Chats.get_accessible_chat_by_id(form.chat_id, user)
+    ):
+        raise HTTPException(404, 'Chat not found')
+
+    enabled, urls, _, configs = await get_openai_runtime_config()
+    if not enabled or not any(config.get('key_pool_id') for config in configs.values()):
+        return []
+    from open_webui.utils.models import get_all_models as load_models
+
+    if not request.app.state.MODELS:
+        await load_models(request, user=user)
+    pools = await get_key_pools()
+    found = {}
+    models = request.app.state.MODELS
+
+    async def resolve_pool(model_id):
+        model = models.get(model_id)
+        if not model or model.get('owned_by') != 'openai' or model.get('pipe'):
+            return None
+        model_info = await Models.get_model_by_id(model_id)
+        if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+            try:
+                await check_model_access(user, model, model_info=model_info)
+            except Exception:
+                return None
+        base_id = model_info.base_model_id if model_info and model_info.base_model_id else model_id
+        base = request.app.state.OPENAI_MODELS.get(base_id) or models.get(base_id)
+        index = (base or {}).get('urlIdx')
+        if index is not None and 0 <= index < len(urls):
+            return configs.get(str(index), configs.get(urls[index], {})).get('key_pool_id')
+        return None
+
+    for model_id in form.model_ids:
+        model = models.get(model_id) or {}
+        if model.get('router'):
+            if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+                try:
+                    await check_model_access(user, model)
+                except Exception:
+                    continue
+            candidates = [route['model_id'] for route in (model.get('info', {}).get('meta', {}).get('routes') or [])]
+        else:
+            candidates = [model_id]
+        for candidate in candidates:
+            pool_id = await resolve_pool(candidate)
+            if pool_id in pools and pool_id not in found:
+                found[pool_id] = await get_pool_status(redis, form.chat_id, pools[pool_id])
+    return list(found.values())
+
+
+async def verify_provider_key(request: Request, user: UserModel, url: str, key: str, api_config: dict):
     async with aiohttp.ClientSession(
         trust_env=True,
         timeout=_MODEL_LIST_TIMEOUT,
@@ -1055,18 +1248,8 @@ async def verify_connection(
                 if auth_type not in ('azure_ad', 'microsoft_entra_id'):
                     headers['api-key'] = key
 
-                # Azure v1 format: base URL already ends with /openai/v1,
-                # use standard /models endpoint without api-version.
-                is_azure_v1 = bool(re.search(r'/openai/v1(?:/|$)', url))
-
-                if is_azure_v1:
-                    verify_url = f'{url.rstrip("/")}/models'
-                else:
-                    api_version = api_config.get('api_version', '') or '2023-03-15-preview'
-                    verify_url = f'{url}/openai/models?api-version={api_version}'
-
                 async with session.get(
-                    url=verify_url,
+                    url=azure_models_url(url, api_config),
                     headers=headers,
                     cookies=cookies,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -1527,10 +1710,16 @@ def convert_responses_result(response: dict) -> dict:
 
 
 @router.post('/chat/completions')
+async def chat_completions(request: Request, form_data: dict, user=Depends(get_verified_user)):
+    return await generate_chat_completion(request, form_data, user)
+
+
 async def generate_chat_completion(
     request: Request,
     form_data: dict,
-    user=Depends(get_verified_user),
+    user,
+    *,
+    key_pool_turn: ChatKeyPoolTurn | None = None,
 ):
     if not await Config.get('openai.enable'):
         raise HTTPException(status_code=503, detail='OpenAI API is disabled')
@@ -1605,6 +1794,15 @@ async def generate_chat_completion(
 
     prefix_id = api_config.get('prefix_id', None)
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
+
+    if key_pool_turn is not None:
+        key_pool_turn.shared_key = None
+        if pool_id := api_config.get('key_pool_id'):
+            pool = (await get_key_pools()).get(pool_id)
+            if pool is None:
+                raise HTTPException(503, 'OpenAI API key pool is unavailable')
+            key = await key_pool_turn.select(pool, payload['model'])
+            api_config = key_pool_auth(api_config)
 
     # Add user info to the payload if the model is a pipeline
     if 'pipeline' in model and model.get('pipeline'):
@@ -1840,6 +2038,13 @@ async def generate_chat_completion(
 
             # Convert Responses API result to simple format
             if is_responses and isinstance(response, dict):
+                if key_pool_turn is not None and response.get('status') in (
+                    'failed',
+                    'cancelled',
+                    'queued',
+                    'in_progress',
+                ):
+                    key_pool_turn.shared_key = None
                 response = convert_responses_result(response)
 
             return response

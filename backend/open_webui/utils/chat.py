@@ -32,6 +32,7 @@ from open_webui.utils.filter import (
 )
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.models import check_model_access, get_all_models, add_tether_model
+from open_webui.utils.openai_key_pools import ChatKeyPoolTurn
 from open_webui.utils.payload import apply_system_prompt_to_body, convert_chat_completions_payload_to_ollama
 from open_webui.utils.response import (
     convert_ollama_response_to_chat_completions,
@@ -69,38 +70,64 @@ async def register_temporary_chat_session(redis, chat_id, user_id, session_id, s
     origin = get_temporary_chat_session_id(chat_id)
     if not origin or not session_id or session_owner != user_id:
         return False
-    owner = await get_temporary_chat(redis, chat_id)
-    if owner is None:
-        if not create or origin != session_id:
-            return False
-    elif owner['user_id'] != user_id:
-        return False
-
-    value = {'user_id': user_id, 'session_id': session_id}
-    if redis is not None:
-        encoded = json.dumps(value, sort_keys=True)
+    while True:
+        owner = await get_temporary_chat(redis, chat_id)
         if owner is None:
-            return bool(
-                await redis.set(_temporary_chat_key(chat_id), encoded, nx=True, ex=TEMPORARY_CHAT_TTL)
-            ) or await register_temporary_chat_session(redis, chat_id, user_id, session_id, session_owner)
-        # An expired/replaced record must not be overwritten after the ownership check.
-        return bool(
-            await redis.eval(
-                "if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end "
-                "redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1",
-                1,
-                _temporary_chat_key(chat_id),
-                json.dumps(owner, sort_keys=True),
-                encoded,
-                TEMPORARY_CHAT_TTL,
-            )
-        )
+            if not create or origin != session_id:
+                return False
+        elif owner['user_id'] != user_id:
+            return False
+
+        value = {**(owner or {}), 'user_id': user_id, 'session_id': session_id}
+        if redis is None:
+            break
+        if owner is None:
+            if await redis.set(
+                _temporary_chat_key(chat_id), json.dumps(value, sort_keys=True), nx=True, ex=TEMPORARY_CHAT_TTL
+            ):
+                return True
+            create = False
+        elif await _replace_temporary_chat(redis, chat_id, owner, value, TEMPORARY_CHAT_TTL):
+            return True
+        else:
+            create = False
     now = time.monotonic()
     for key, (expiry, _) in list(_temporary_chat_owners.items()):
         if expiry <= now:
             _temporary_chat_owners.pop(key, None)
     _temporary_chat_owners[chat_id] = (now + TEMPORARY_CHAT_TTL, value)
     return True
+
+
+async def _replace_temporary_chat(redis, chat_id, previous, value, ttl=0):
+    return bool(
+        await redis.eval(
+            "if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end "
+            "if ARGV[3] == '0' then redis.call('set', KEYS[1], ARGV[2], 'KEEPTTL') "
+            "else redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]) end; return 1",
+            1,
+            _temporary_chat_key(chat_id),
+            json.dumps(previous, sort_keys=True),
+            json.dumps(value, sort_keys=True),
+            ttl,
+        )
+    )
+
+
+async def set_temporary_key_assignment(redis, chat_id, pool_id, previous, row_id) -> bool:
+    while True:
+        owner = await get_temporary_chat(redis, chat_id)
+        if owner is None:
+            raise HTTPException(status_code=404, detail='Temporary chat expired or unavailable')
+        assignments = owner.get('key_pool_assignments', {})
+        if assignments.get(pool_id) != previous:
+            return False
+        value = {**owner, 'key_pool_assignments': {**assignments, pool_id: row_id}}
+        if redis is None:
+            _temporary_chat_owners[chat_id] = (_temporary_chat_owners[chat_id][0], value)
+            return True
+        if await _replace_temporary_chat(redis, chat_id, owner, value):
+            return True
 
 
 # When the question has been asked, let silence not be the
@@ -111,6 +138,8 @@ async def dispatch_chat_completion(
     user: Any,
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
+    *,
+    key_pool_turn: ChatKeyPoolTurn | None = None,
 ):
     log.debug('generate_chat_completion: %s', form_data)
     if BYPASS_MODEL_ACCESS_CONTROL:
@@ -192,6 +221,7 @@ async def dispatch_chat_completion(
                 user,
                 bypass_filter=True,
                 bypass_system_prompt=bypass_system_prompt,
+                key_pool_turn=key_pool_turn,
             )
             # Upstream errors come back as a response object.
             if not isinstance(response, StreamingResponse):
@@ -208,6 +238,7 @@ async def dispatch_chat_completion(
                 user,
                 bypass_filter=True,
                 bypass_system_prompt=bypass_system_prompt,
+                key_pool_turn=key_pool_turn,
             )
             if not isinstance(response, dict):
                 return response
@@ -246,6 +277,7 @@ async def dispatch_chat_completion(
             request=request,
             form_data=form_data,
             user=user,
+            key_pool_turn=key_pool_turn,
         )
 
 
@@ -255,12 +287,16 @@ async def generate_chat_completion(
     user: Any,
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
+    *,
+    key_pool_turn: ChatKeyPoolTurn | None = None,
 ):
     # Read before dispatch; pipes take the metadata and may swap in their base model.
     model_id = form_data.get('model')
     task = (form_data.get('metadata') or {}).get('task')
 
-    response = await dispatch_chat_completion(request, form_data, user, bypass_filter, bypass_system_prompt)
+    response = await dispatch_chat_completion(
+        request, form_data, user, bypass_filter, bypass_system_prompt, key_pool_turn=key_pool_turn
+    )
 
     # Task calls never reach the chat response handler, which logs chat replies.
     if task and isinstance(response, dict):

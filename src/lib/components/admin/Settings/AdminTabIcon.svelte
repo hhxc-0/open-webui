@@ -21,7 +21,7 @@
 
 {#if id === 'general'}
 	<SettingsAlt {className} {strokeWidth} />
-{:else if id === 'authentication'}
+{:else if id === 'authentication' || id === 'api-keys'}
 	<Lock {className} {strokeWidth} />
 {:else if id === 'connections'}
 	<Link {className} {strokeWidth} />
