@@ -264,7 +264,7 @@ from open_webui.utils.middleware import (
     process_chat_response,
     publish_chat_failed_event,
 )
-from open_webui.utils.misc import get_response_error_detail, merge_model_params
+from open_webui.utils.misc import get_message_list, get_response_error_detail, merge_model_params
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.models import (
     check_model_access,
@@ -274,6 +274,9 @@ from open_webui.utils.models import (
 )
 from open_webui.routers.openai import get_tether_model, get_tether_models
 from open_webui.utils.payload import apply_model_controls
+from open_webui.utils.prompt_filter_files import exclude_originals, personal_prompt_filters, prepare_file_copies
+from open_webui.utils.prompt_filter_scope import SCOPE_CONFIG_KEYS, model_destination, prompt_filter_policy
+from open_webui.utils.task import get_task_model_id
 from open_webui.utils.oauth import (
     OAuthClientInformationFull,
     OAuthClientManager,
@@ -836,7 +839,7 @@ app.include_router(retrieval.router, prefix='/api/v1/retrieval', tags=['retrieva
 app.include_router(configs.router, prefix='/api/v1/configs', tags=['configs'])
 
 from open_webui.env import UVICORN_WORKERS, REDIS_URL
-from open_webui.routers import tether
+from open_webui.routers import prompt_filters, tether
 
 app.include_router(tether.router, prefix='/api/v1/tether', tags=['tether'])
 app.include_router(auths.router, prefix='/api/v1/auths', tags=['auths'])
@@ -863,6 +866,7 @@ app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories']
 app.include_router(folders.router, prefix='/api/v1/folders', tags=['folders'])
 app.include_router(groups.router, prefix='/api/v1/groups', tags=['groups'])
 app.include_router(files.router, prefix='/api/v1/files', tags=['files'])
+app.include_router(prompt_filters.router, prefix='/api/v1/prompt-filters', tags=['prompt-filters'])
 app.include_router(functions.router, prefix='/api/v1/functions', tags=['functions'])
 app.include_router(evaluations.router, prefix='/api/v1/evaluations', tags=['evaluations'])
 if ENABLE_ADMIN_ANALYTICS:
@@ -950,7 +954,23 @@ async def get_models(
             )
         except Exception as exc:
             log.debug('Agent discovery unavailable: %s', type(exc).__name__)
-    return {'data': models}
+    scope_config = await Config.get_many(*SCOPE_CONFIG_KEYS)
+    runtime_models = {model['id']: model for model in all_models}
+    destinations = {**runtime_models, **{model['id']: model for model in models}}
+    public_models = []
+    for model in models:
+        task_models = runtime_models
+        if model.get('owner_id') and (model.get('base_url') or '').startswith('tether://'):
+            task_models = {**runtime_models, model['id']: model}
+        task_id = get_task_model_id(
+            model['id'], scope_config.get('task.model.default'), scope_config.get('task.model.external'), task_models
+        )
+        public_models.append({
+            **model,
+            'prompt_filter_destination': model_destination(model, destinations, scope_config),
+            'autocomplete_prompt_filter_destination': model_destination(task_models.get(task_id), destinations, scope_config),
+        })
+    return {'data': public_models}
 
 
 @app.get('/api/models/base')
@@ -1357,6 +1377,58 @@ async def prepare_chat_request(request: Request, form_data: dict, user):
 
     metadata['is_new_chat'] = is_new_chat
 
+    filter_status = form_data.pop('prompt_filter_status', None)
+    filter_revision = form_data.pop('prompt_filter_revision', None)
+    inline_files = form_data.pop('prompt_filter_inline_files', None)
+    filters = personal_prompt_filters(user)
+    if filters.rules and (filter_status is not None or filters.filterTextFiles):
+        candidates = request.app.state.MODELS
+        scope_config = await Config.get_many(*SCOPE_CONFIG_KEYS)
+        destinations = [
+            model_destination(
+                model if item['model_id'] == model_id else candidates.get(item['model_id']), candidates, scope_config
+            )
+            for item in message_ids
+        ]
+        policy = prompt_filter_policy(filters.model_dump(), destinations)
+        if filter_status is not None and (
+            policy == 'unknown' or filter_revision != filters.revision or (policy == 'filter' and filter_status != 'filter')
+        ):
+            raise HTTPException(409, {
+                'code': 'prompt_filter_scope_changed',
+                'message': 'Prompt filter settings or provider changed. Refresh and try again.',
+            })
+
+        if filters.filterTextFiles:
+            attachments = [
+                *(metadata.get('files') or []),
+                *((user_message or {}).get('files') or []),
+            ]
+            if existing_chat and await Chats.get_accessible_chat_by_id(chat_id, user, permission='read', chat=existing_chat):
+                branch_id = (
+                    parent_id or (user_message or {}).get('parentId') or metadata.get('assistant_message_id')
+                )
+                if branch_id:
+                    history = await Chats.get_messages_map_by_chat_id(chat_id) or {}
+                    for item in get_message_list(history, branch_id):
+                        attachments.extend(item.get('files') or [])
+            if policy == 'unknown' and any(
+                isinstance(item, dict) and item.get('type') in ('file', 'filesystem') for item in attachments
+            ):
+                raise HTTPException(409, {'code': 'prompt_filter_scope_changed'})
+            if policy == 'filter':
+                copies = await prepare_file_copies(request, user, filters, attachments)
+                if inline_files and (is_temporary_chat_id(chat_id) or not chat_id):
+                    if not isinstance(inline_files, list) or any(
+                        not isinstance(item, dict) or not isinstance(item.get('name'), str)
+                        or not isinstance(item.get('content'), str) for item in inline_files
+                    ):
+                        raise HTTPException(422, 'Invalid temporary text attachment')
+                    for index, item in enumerate(inline_files):
+                        copies[f'inline:{index}'] = {'name': item['name'], 'content': item['content'].encode('utf-8')}
+                if copies:
+                    request.state.prompt_filter_file_copies = copies
+
     return model, metadata, message_ids, {
         'model_id': model_id,
         'model_info': model_info,
@@ -1738,7 +1810,11 @@ async def chat_completion(
                             user.id,
                         )
 
-        request.state.metadata = metadata
+        copies = getattr(request.state, 'prompt_filter_file_copies', {})
+        request.state.metadata = (
+            {**metadata, 'files': exclude_originals(metadata.get('files') or [], copies)}
+            if copies else metadata
+        )
         form_data['metadata'] = metadata
 
     except HTTPException:
@@ -1774,6 +1850,16 @@ async def chat_completion(
             try:
                 await apply_chat_model_controls(form_data, metadata, model, model_info, model_id)
                 ctx = None
+                copies = getattr(request.state, 'prompt_filter_file_copies', {})
+                if copies:
+                    # The original references have already been saved. Use a separate runtime projection.
+                    metadata['files'] = exclude_originals(metadata.get('files') or [], copies)
+                    if metadata.get('user_message'):
+                        metadata['user_message'] = {
+                            **metadata['user_message'],
+                            'files': exclude_originals(metadata['user_message'].get('files') or [], copies),
+                        }
+                    form_data['files'] = exclude_originals(form_data.get('files') or [], copies)
                 if is_new_chat:
                     await initialize_machine_directory(
                         request, user, metadata, form_data.get('machine_id'), requested_directory
@@ -2163,6 +2249,10 @@ async def chat_completion_preview(
             detail=str(e),
         )
 
+    copies = getattr(request.state, 'prompt_filter_file_copies', {})
+    if copies:
+        metadata['files'] = exclude_originals(metadata.get('files') or [], copies)
+        form_data['files'] = exclude_originals(form_data.get('files') or [], copies)
     request.state.metadata = metadata
     form_data['metadata'] = metadata
 

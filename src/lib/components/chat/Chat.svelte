@@ -164,6 +164,11 @@
 
 	import Banner from '../common/Banner.svelte';
 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
+	import { filterPolicy, filterSettings } from '$lib/prompt-filters/matcher';
+	import { checkDraft, filterRevision, type DraftReceipt } from '$lib/prompt-filters/draft';
+	import { ensureFileDelta, prepareAttachmentChecks, inlineText, ruleDigest } from '$lib/prompt-filters/files';
+	import { PromptFilterWorker } from '$lib/prompt-filters/worker';
+
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Navbar from '$lib/components/chat/Navbar.svelte';
 	import ChatStatus from './ChatStatus.svelte';
@@ -239,6 +244,7 @@
 		machineContext?: MachineContext | null;
 		chatVariables?: Record<string, any>;
 		submit?: boolean;
+		filterReceipt?: DraftReceipt;
 		selectedModels: string[];
 		params: Record<string, any>;
 		history: typeof history;
@@ -254,7 +260,7 @@
 	export let suggestedPrompts = [];
 	export let selectedText = '';
 	export let notePageId = '';
-	export let noteFiles = [];
+	export let noteFiles: any[] = [];
 	export let onBeforeNoteSubmit: (() => Promise<void>) | null = null;
 	export let onInsertToNote: ((content: string) => void) | null = null;
 	export let onCloseEmbedded: (() => void) | null = null;
@@ -517,7 +523,7 @@
 	let thinkingEffort: null | 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' = null;
 	let webSearchActive = false;
 	let showWebSearchConfirm = false;
-	let pendingWebSearchPrompt: string | null = null;
+	let pendingWebSearchPrompt: { text: string; options: PromptSubmitOptions } | null = null;
 	let pendingWebSearchMode: '' | 'external' | 'native' = '';
 	let webSearchConfirmed = false;
 
@@ -697,6 +703,77 @@
 
 	// Chat Input
 	export let prompt = '';
+	type PromptSubmitOptions = {
+		rescan?: boolean;
+		_raw?: boolean;
+		bridge?: { userMessageId: string; modelId: string } | null;
+		fromComposer?: boolean;
+		receipt?: DraftReceipt;
+		noteContext?: string;
+	};
+	const sendFilterWorker = new PromptFilterWorker();
+	onDestroy(() => sendFilterWorker.destroy());
+	let checkingPrompt = false;
+
+	function promptScope(modelIds: string[]) {
+		return filterPolicy(filterSettings($settings.promptFilters), modelIds.map(
+			(id) => $models?.find((model) => model.id === id)?.prompt_filter_destination
+		));
+	}
+
+	const activePromptModels = () => atSelectedModel ? [atSelectedModel.id] : [...selectedModels];
+
+	function filterErrorMessage(error: unknown) {
+		const code = error instanceof Error ? error.message : '';
+		if (code === 'unknown') return $i18n.t('settings.personal.filters.error.unknown');
+		if (code === 'changed' || code === 'stale') return $i18n.t('settings.personal.filters.error.changed');
+		if (code === 'file') return $i18n.t('settings.personal.filters.error.file');
+		return $i18n.t('settings.personal.filters.error.scan');
+	}
+
+	async function checkOutgoingPrompt(
+		text: string,
+		modelIds: string[],
+		options: Pick<PromptSubmitOptions, 'fromComposer' | 'receipt' | 'rescan'> = {}
+	) {
+		const filterOptions = filterSettings($settings.promptFilters);
+		const policy = promptScope(modelIds);
+		if (policy === 'skip' || !text) return { text, receipt: options.receipt, policy };
+		if (policy === 'unknown') throw new Error('unknown');
+		const receipt = !options.rescan && options.receipt?.text === text && options.receipt.revision === filterRevision(filterOptions)
+			? options.receipt
+			: options.fromComposer
+				? await messageInput?.checkComposerPrompt(text)
+				: undefined;
+		if (options.fromComposer && !receipt && text !== prompt) throw new Error('changed');
+		const checked = receipt ?? await checkDraft(sendFilterWorker, filterOptions, policy, text, options.receipt, options.rescan);
+		if (filterRevision(filterSettings($settings.promptFilters)) !== filterRevision(filterOptions)) {
+			throw new Error('changed');
+		}
+		return { text: checked?.text ?? text, receipt: checked, policy };
+	}
+
+	async function prepareContextPreview(text: string, modelId: string, attachments: any[]) {
+		try {
+			const checked = await checkOutgoingPrompt(text, [modelId], {
+				receipt: messageInput?.getPromptFilterReceipt(),
+				fromComposer: promptScope([modelId]) === promptScope(activePromptModels())
+			});
+			const options = filterSettings($settings.promptFilters);
+			if (checked.policy === 'filter' && options.filterTextFiles) {
+				await prepareAttachmentChecks(localStorage.token, attachments, options, sendFilterWorker);
+			}
+			if (checked.policy !== promptScope([modelId])) throw new Error('changed');
+			return {
+				text: checked.text,
+				status: options.rules.length && checked.policy !== 'unknown' ? checked.policy : undefined,
+				revision: ruleDigest(options)
+			};
+		} catch (error) {
+			throw new Error(filterErrorMessage(error));
+		}
+	}
+
 	let chatFiles: any[] = [];
 	export let files: any[] = [];
 	let machineContext: MachineContext | null = null;
@@ -1243,7 +1320,9 @@
 		if (embeddedDraft?.submit || initialPrompt) {
 			await tick();
 			if (!signal.aborted)
-				submitHandler(embeddedDraft?.submit ? embeddedDraft.prompt : initialPrompt);
+				submitHandler(embeddedDraft?.submit ? embeddedDraft.prompt : initialPrompt, {
+					receipt: embeddedDraft?.filterReceipt
+				});
 		}
 	};
 
@@ -1255,7 +1334,7 @@
 			messageInput?.setTextHandler(data, async () => {
 				if (!($settings?.insertSuggestionPrompt ?? false)) {
 					await tick();
-					submitHandler(prompt);
+					submitHandler(prompt, { fromComposer: true });
 				}
 			});
 		}
@@ -3819,7 +3898,20 @@
 				[targetChatId]: (q[targetChatId] ?? []).filter((m) => !queuedMessageIds.has(m.id))
 			}));
 
-			await submitPrompt(combinedPrompt, combinedFiles);
+			const revision = filterRevision(filterSettings($settings.promptFilters));
+			let offset = 0;
+			const ranges = queuedMessages.flatMap((entry) => {
+				const start = offset;
+				offset += entry.prompt.length + 2;
+				return entry.filterReceipt?.revision === revision && entry.filterReceipt.text === entry.prompt
+					? entry.filterReceipt.ranges.map((range) => ({ start: range.start + start, end: range.end + start }))
+					: [];
+			});
+			const checked = await checkOutgoingPrompt(combinedPrompt, activePromptModels(), {
+				receipt: ranges.length ? { text: combinedPrompt, revision, ranges } : undefined,
+				rescan: true
+			});
+			await submitPrompt(checked.text, combinedFiles, null, checked.receipt, queuedMessages[0].noteContext);
 		} catch (error) {
 			console.error(error);
 			chatRequestQueues.update((q) => ({
@@ -3842,7 +3934,8 @@
 		!!$chatId &&
 		!isTemporaryChatId($chatId) &&
 		(chat?.user_id ?? $user?.id) === $user?.id &&
-		!messageFiles.some((file) => file.type === 'filesystem');
+		!messageFiles.some((file) => file.type === 'filesystem') &&
+		!filterSettings($settings.promptFilters).rules.length;
 
 	// Messages the backend queued under the reply shown, listed with the browser's queue.
 	$: backendQueue = (
@@ -3897,7 +3990,7 @@
 			}));
 			await stopResponse(false);
 			await tick();
-			await submitPrompt(item.prompt, item.files);
+			await submitPrompt(item.prompt, item.files, null, item.filterReceipt, item.noteContext);
 		} catch (error) {
 			toast.error(String(error));
 			chatRequestQueues.update((q) => ({
@@ -4351,15 +4444,23 @@
 	const submitPrompt = async (
 		inputContent: string,
 		inputFiles: any[],
-		bridgeRequest: { userMessageId: string; modelId: string } | null = null
+		bridgeRequest: { userMessageId: string; modelId: string } | null = null,
+		receipt?: DraftReceipt,
+		noteContext = ''
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
+		const targetModelIds = bridgeRequest ? [bridgeRequest.modelId] : activePromptModels();
+		const checked = bridgeRequest
+			? { text: inputContent, receipt: undefined, policy: undefined }
+			: await checkOutgoingPrompt(inputContent, targetModelIds, { receipt });
+		const content = checked.text + noteContext;
+		if (!bridgeRequest && !equal(targetModelIds, activePromptModels())) throw new Error('changed');
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
-			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles)) {
+			if (tabs?.openFeatureTab('chat', false, content, inputFiles, checked.receipt)) {
 				atSelectedModel = undefined;
 				return { status: 'submitted' as const };
 			}
-			prompt = inputContent;
+			prompt = content;
 			files = inputFiles;
 			messageInput?.setText(prompt);
 			return { status: 'deferred' as const };
@@ -4394,7 +4495,7 @@
 			role: 'user',
 			user: { id: $user?.id, name: $user?.name },
 			user_id: $user?.id,
-			content: inputContent,
+			content,
 			files: _files.length > 0 ? _files : undefined,
 			timestamp: Math.floor(Date.now() / 1000), // Unix epoch
 			models: selectedModels,
@@ -4440,7 +4541,10 @@
 		}
 
 		return await sendMessage(history, userMessageId, {
-			modelId: bridgeRequest?.modelId ?? null
+			modelId: bridgeRequest?.modelId ?? null,
+			targetModelIds,
+			filterStatus: checked.policy,
+			filterRuleRevision: ruleDigest(filterSettings($settings.promptFilters))
 		});
 	};
 
@@ -4806,11 +4910,9 @@
 
 	const submitHandler = async (
 		userPrompt: string,
-		{
-			_raw = false,
-			bridge: bridgeRequest = null
-		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null } = {}
+		options: PromptSubmitOptions = {}
 	): Promise<BridgeSubmission> => {
+		const { bridge: bridgeRequest = null, noteContext = '' } = options;
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
@@ -4819,7 +4921,7 @@
 				return { status: 'rejected' };
 			}
 		}
-		if (processing === 'uploading') return { status: 'deferred' };
+		if (processing === 'uploading' || checkingPrompt) return { status: 'deferred' };
 		if ($models === null) return { status: 'deferred' };
 		emitTyping(false);
 		if (bridgeRequest && (selectedModelIds.length !== 1 || !bridgeRequest.modelId))
@@ -4926,10 +5028,37 @@
 			webSearchActive &&
 			!webSearchConfirmed
 		) {
-			pendingWebSearchPrompt = bridgeRequest ? null : (userPrompt ?? '');
+			pendingWebSearchPrompt = bridgeRequest ? null : { text: userPrompt, options };
 			openWebSearchConfirm();
 			return { status: 'deferred' };
 		}
+
+		const targets = bridgeRequest ? [bridgeRequest.modelId] : activePromptModels();
+		const draftHistory = history;
+		let receipt = options.receipt;
+		if (!bridgeRequest) {
+			checkingPrompt = true;
+			try {
+				const checked = await checkOutgoingPrompt(userPrompt, targets, options);
+				if (history !== draftHistory || !equal(targets, activePromptModels())) throw new Error('changed');
+				userPrompt = checked.text;
+				receipt = checked.receipt;
+				if (!userPrompt && !noteContext && !files.length) {
+					await clearDraft(getDraftChatId());
+					return { status: 'rejected' };
+				}
+				const filterOptions = filterSettings($settings.promptFilters);
+				if (filterOptions.filterTextFiles && checked.policy === 'filter') {
+					await prepareAttachmentChecks(localStorage.token, [...chatFiles, ...files], filterOptions, sendFilterWorker);
+				}
+			} catch (error) {
+				toast.error(filterErrorMessage(error));
+				return { status: 'rejected' };
+			} finally {
+				checkingPrompt = false;
+			}
+		}
+		const checkedComposerText = prompt;
 
 		// Uploads need the chat first. Otherwise the message shows at once and submitPrompt sets
 		// up the chat, which can take several round trips (e.g. a folder's working directory).
@@ -4962,7 +5091,7 @@
 			if (bridgeRequest) return { status: 'deferred' };
 			chatRequestQueues.update((q) => ({
 				...q,
-				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
+				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files, filterReceipt: receipt, noteContext }]
 			}));
 			messageInput?.setText('');
 			prompt = '';
@@ -4986,7 +5115,7 @@
 				const _files = structuredClone(files);
 				chatRequestQueues.update((q) => ({
 					...q,
-					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files }]
+					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files, filterReceipt: receipt, noteContext }]
 				}));
 				// Clear input
 				messageInput?.setText('');
@@ -5000,18 +5129,30 @@
 			}
 		}
 
-		// Clear input and submit
+		// Keep edits made while this submission was waiting.
+		if (!bridgeRequest && (history !== draftHistory || !equal(targets, activePromptModels()) ||
+			(options.fromComposer && checkedComposerText !== prompt))) {
+			toast.error(filterErrorMessage(new Error('changed')));
+			return { status: 'rejected' };
+		}
+		await clearDraft(getDraftChatId());
 		messageInput?.setText('');
 		prompt = '';
 		const _files = structuredClone(files);
 		files = [];
 		messageInput?.setText('');
 
-		return (
-			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
-				status: 'rejected'
+		try {
+			return (await submitPrompt(userPrompt, _files, bridgeRequest, receipt, noteContext)) ?? { status: 'rejected' };
+		} catch (error) {
+			if (history === draftHistory && !prompt) {
+				files = _files;
+				prompt = userPrompt;
+				messageInput?.setText(prompt);
 			}
-		);
+			toast.error(filterErrorMessage(error));
+			return { status: 'rejected' };
+		}
 	};
 
 	// Agent ids are checked by the backend, so an unlisted one can still be sent.
@@ -5027,13 +5168,19 @@
 			modelId = null,
 			modelIdx = null,
 			regenerationPrompt = null,
-			regenerationMessageId = null
+			regenerationMessageId = null,
+			targetModelIds,
+			filterStatus,
+			filterRuleRevision
 		}: {
 			messages?: any[] | null;
 			modelId?: string | null;
 			modelIdx?: number | null;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
+			targetModelIds?: string[];
+			filterStatus?: 'filter' | 'skip' | 'unknown';
+			filterRuleRevision?: string;
 		} = {}
 	) => {
 		const parent = _history.messages[parentId];
@@ -5063,7 +5210,7 @@
 			selectedModels = [atSelectedModel.id];
 			atSelectedModel = undefined;
 		}
-		const selectedModelIds = modelId ? [modelId] : selectedModels;
+		const selectedModelIds = targetModelIds ?? (modelId ? [modelId] : [...selectedModels]);
 		if (!modelId && history.messages[parentId]) {
 			history.messages[parentId].models = [...selectedModelIds];
 		}
@@ -5168,7 +5315,9 @@
 						// Send message_ids even for single-column regenerations to preserve modelIdx on reload.
 						messageIdsList: messageIdsList.length > 0 ? messageIdsList : undefined,
 						regenerationPrompt,
-						regenerationMessageId
+						regenerationMessageId,
+						filterStatus,
+						filterRuleRevision
 					}
 				);
 				submittedTaskIds =
@@ -5248,12 +5397,16 @@
 			messageIdsList,
 			regenerationPrompt,
 			regenerationMessageId,
-			continueResponse = false
+			continueResponse = false,
+			filterStatus,
+			filterRuleRevision
 		}: {
 			messageIdsList?: Array<{ model_id: string; message_id: string }>;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
 			continueResponse?: boolean;
+			filterStatus?: 'filter' | 'skip' | 'unknown';
+			filterRuleRevision?: string;
 		} = {}
 	) => {
 		const responseMessage = _history.messages[responseMessageId];
@@ -5391,85 +5544,123 @@
 			$config?.features?.enable_tool_servers && (model.info?.meta?.capabilities?.terminal ?? true);
 		const useChatVariablesFallback = !_chatId || $temporaryChat || isTemporaryChatId(_chatId);
 
-		const res = await generateOpenAIChatCompletion(
-			localStorage.token,
-			{
-				stream: stream,
-				model: model.id,
-				...(messages.length > 0 ? { messages } : {}),
-				params: {
-					...$settings?.params,
-					...Object.fromEntries(Object.entries(params).filter(([, value]) => value !== null)),
-					model_controls: $settings?.params?.model_controls ?? {},
-					stop: getStopTokens()
-				},
-
-				files: embedded
-					? [...(files ?? []), ...noteFiles]
-					: (files?.length ?? 0) > 0
-						? files
-						: undefined,
-
-				filter_ids:
-					$config?.features?.enable_functions && selectedFilterIds.length > 0
-						? selectedFilterIds
-						: undefined,
-				tool_ids: toolIds.filter((id) =>
-					id.startsWith('server:')
-						? $config?.features?.enable_tool_servers
-						: $config?.features?.enable_tools
-				),
-				skill_ids: skillIds.length > 0 ? skillIds : undefined,
-				machine_id: machineEnabled && requestMachineId ? requestMachineId : null,
-				machine_cwd: !_chatId ? requestMachineCwd : undefined,
-				features: chatFeatures,
-				variables: {
-					...getPromptVariables(
-						$user?.name,
-						$settings?.userLocation ? userLocation : undefined,
-						$user?.email
-					)
-				},
-				...(useChatVariablesFallback ? { chat_variables: chatVariables } : {}),
-
-				session_id: $socket?.id,
-				chat_id: _chatId || undefined,
-				folder_id:
-					$selectedFolder?.id ?? ($temporaryChat && draftFolderId ? draftFolderId : undefined),
-
-				id: responseMessageId,
-				...(messageIdsList ? { message_ids: messageIdsList } : {}),
-				parent_id: userMessage?.parentId ?? null,
-				...(userMessage?.meta?.status === 'pending' ? { queue: true } : {}),
-				// Whether a message is queued is the backend's call, not a status the browser sends.
-				user_message:
-					userMessage?.meta?.status === 'pending'
-						? { ...userMessage, meta: { ...userMessage.meta, status: undefined } }
-						: userMessage,
-				...(regenerationPrompt ? { regeneration_prompt: regenerationPrompt } : {}),
-				...(regenerationMessageId ? { regeneration_message_id: regenerationMessageId } : {}),
-				...(continueResponse ? { assistant_message_id: responseMessageId } : {}),
-
-				background_tasks: {
-					...(!$temporaryChat &&
-					(!_chatId ||
-						((userMessage?.parentId ?? null) === null &&
-							createMessagesList(_history, responseMessageId).length === 2) ||
-						(branchPointMessageId && userMessage?.parentId === branchPointMessageId))
-						? {
-								title_generation: $settings?.title?.auto ?? true,
-								tags_generation: $settings?.autoTags ?? true
-							}
-						: {}),
-					follow_up_generation: $settings?.autoFollowUps ?? true
+		const sendPayload = async () => {
+			const fileFilterOptions = filterSettings($settings.promptFilters);
+			const destination = promptScope(messageIdsList?.map((item) => item.model_id) ?? [model.id]);
+			const filterFiles = fileFilterOptions.filterTextFiles && destination === 'filter';
+			const attachments = [...files, ...chatMessageFiles, ...(userMessage?.files ?? []), ...(embedded ? noteFiles : [])];
+			if (fileFilterOptions.filterTextFiles && destination === 'unknown' && attachments.length) throw new Error('unknown');
+			const transientFiles = filterFiles
+				? await prepareAttachmentChecks(localStorage.token, attachments, fileFilterOptions, sendFilterWorker)
+				: [];
+			if (!filterFiles && !rawDocumentsEnabled) {
+				for (const file of files.filter((item) => item.prompt_filter_unindexed && item.id)) {
+					const response = await fetch(`${WEBUI_API_BASE_URL}/retrieval/process/file`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.token}` },
+						body: JSON.stringify({ file_id: file.id })
+					});
+					if (!response.ok) throw new Error('file');
+					file.prompt_filter_unindexed = false;
+					file.collection_name = `file-${file.id}`;
 				}
-			},
-			`${WEBUI_BASE_URL}/api`
-		).catch(async (error) => {
+			}
+			const requestFiles = filterFiles ? files.filter((file) => inlineText(file) === undefined) : files;
+			const requestUserMessage = filterFiles && userMessage
+				? { ...userMessage, files: userMessage.files?.filter((file: any) => inlineText(file) === undefined) }
+				: userMessage;
+
+			const body = {
+					stream: stream,
+					model: model.id,
+					...(filterStatus && filterStatus !== 'unknown' && filterRuleRevision
+						? { prompt_filter_status: filterStatus, prompt_filter_revision: filterRuleRevision }
+						: {}),
+					...(transientFiles.length ? { prompt_filter_inline_files: transientFiles } : {}),
+					...(messages.length > 0 ? { messages } : {}),
+					params: {
+						...$settings?.params,
+						...Object.fromEntries(Object.entries(params).filter(([, value]) => value !== null)),
+						model_controls: $settings?.params?.model_controls ?? {},
+						stop: getStopTokens()
+					},
+
+					files: embedded
+						? [...requestFiles, ...noteFiles]
+						: requestFiles.length > 0
+							? requestFiles
+							: undefined,
+
+					filter_ids:
+						$config?.features?.enable_functions && selectedFilterIds.length > 0
+							? selectedFilterIds
+							: undefined,
+					tool_ids: toolIds.filter((id) =>
+						id.startsWith('server:')
+							? $config?.features?.enable_tool_servers
+							: $config?.features?.enable_tools
+					),
+					skill_ids: skillIds.length > 0 ? skillIds : undefined,
+					machine_id: machineEnabled && requestMachineId ? requestMachineId : null,
+					machine_cwd: !_chatId ? requestMachineCwd : undefined,
+					features: chatFeatures,
+					variables: {
+						...getPromptVariables(
+							$user?.name,
+							$settings?.userLocation ? userLocation : undefined,
+							$user?.email
+						)
+					},
+					...(useChatVariablesFallback ? { chat_variables: chatVariables } : {}),
+
+					session_id: $socket?.id,
+					chat_id: _chatId || undefined,
+					folder_id:
+						$selectedFolder?.id ?? ($temporaryChat && draftFolderId ? draftFolderId : undefined),
+
+					id: responseMessageId,
+					...(messageIdsList ? { message_ids: messageIdsList } : {}),
+					parent_id: userMessage?.parentId ?? null,
+					...(userMessage?.meta?.status === 'pending' ? { queue: true } : {}),
+					// Whether a message is queued is the backend's call, not a status the browser sends.
+					user_message:
+						userMessage?.meta?.status === 'pending'
+							? { ...requestUserMessage, meta: { ...userMessage.meta, status: undefined } }
+							: requestUserMessage,
+					...(regenerationPrompt ? { regeneration_prompt: regenerationPrompt } : {}),
+					...(regenerationMessageId ? { regeneration_message_id: regenerationMessageId } : {}),
+					...(continueResponse ? { assistant_message_id: responseMessageId } : {}),
+
+					background_tasks: {
+						...(!$temporaryChat &&
+						(!_chatId ||
+							((userMessage?.parentId ?? null) === null &&
+								createMessagesList(_history, responseMessageId).length === 2) ||
+							(branchPointMessageId && userMessage?.parentId === branchPointMessageId))
+							? {
+									title_generation: $settings?.title?.auto ?? true,
+									tags_generation: $settings?.autoTags ?? true
+								}
+							: {}),
+						follow_up_generation: $settings?.autoFollowUps ?? true
+					}
+			};
+			const transmit = () => generateOpenAIChatCompletion(localStorage.token, body, `${WEBUI_BASE_URL}/api`);
+			return transmit().catch(async (error) => {
+				if (filterFiles && error?.code === 'prompt_filter_delta_stale' && error.source) {
+					await ensureFileDelta(localStorage.token, error.source, fileFilterOptions, sendFilterWorker);
+					return await transmit();
+				}
+				throw error;
+			});
+		};
+		const res = await sendPayload().catch(async (error) => {
 			console.log(error);
 
 			let errorMessage = error;
-			if (error?.error?.message) {
+			if (['unknown', 'changed', 'stale', 'file', 'timeout'].includes(error?.message)) {
+				errorMessage = filterErrorMessage(error);
+			} else if (error?.error?.message) {
 				errorMessage = error.error.message;
 			} else if (error?.message) {
 				errorMessage = error.message;
@@ -5661,7 +5852,16 @@
 			toast.error($i18n.t('Model not selected'));
 			return;
 		}
-		let userPrompt = prompt;
+		const targets = activePromptModels();
+		let checked: Awaited<ReturnType<typeof checkOutgoingPrompt>>;
+		try {
+			checked = await checkOutgoingPrompt(prompt, targets);
+			if (!equal(targets, activePromptModels())) throw new Error('changed');
+		} catch (error) {
+			toast.error(filterErrorMessage(error));
+			return;
+		}
+		const userPrompt = checked.text;
 		let userMessageId = uuidv4();
 
 		let userMessage = {
@@ -5692,7 +5892,11 @@
 			scrollToBottom();
 		}
 
-		await sendMessage(history, userMessageId);
+		await sendMessage(history, userMessageId, {
+			targetModelIds: targets,
+			filterStatus: checked.policy,
+			filterRuleRevision: ruleDigest(filterSettings($settings.promptFilters))
+		});
 	};
 
 	const regenerateResponse = async (message, suggestionPrompt = null) => {
@@ -5935,7 +6139,7 @@
 		return folderId ? `chat-input-folder-${folderId}` : 'chat-input';
 	};
 
-	const getEmbeddedDraft = (text?: string, inputFiles: any[] = []) =>
+	const getEmbeddedDraft = (text?: string, inputFiles: any[] = [], filterReceipt?: DraftReceipt) =>
 		structuredClone({
 			selectedModels: atSelectedModel ? [atSelectedModel.id] : selectedModels,
 			params,
@@ -5948,7 +6152,8 @@
 			controls: getChatInputControls(),
 			prompt: text ?? '',
 			files: inputFiles,
-			submit: text !== undefined
+			submit: text !== undefined,
+			filterReceipt
 		});
 
 	const getChatInputControls = () => ({
@@ -6070,12 +6275,12 @@
 	let showDeleteConfirm = false;
 
 	const confirmWebSearch = async () => {
-		const userPrompt = pendingWebSearchPrompt;
+		const pending = pendingWebSearchPrompt;
 		pendingWebSearchPrompt = null;
 		webSearchConfirmed = true;
 
-		if (userPrompt !== null) {
-			await submitHandler(userPrompt);
+		if (pending !== null) {
+			await submitHandler(pending.text, pending.options);
 		} else if (pendingWebSearchMode) {
 			webSearchMode = pendingWebSearchMode;
 			pendingWebSearchMode = '';
@@ -6685,11 +6890,10 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
 											if (e.detail || files.length > 0) {
 												await tick();
 
-												submitHandler(withSelectedText(e.detail));
+												submitHandler(e.detail, { fromComposer: true, noteContext: withSelectedText('') });
 											}
 										}}
 									/>
@@ -6738,7 +6942,7 @@
 														class="flex min-h-8 w-full items-center justify-between py-1 text-left text-[0.8125rem] leading-5 text-base-500 transition hover:text-base-700 dark:text-base-500 dark:hover:text-base-300"
 														on:click={async () => {
 															await tick();
-															await submitHandler(withSelectedText(suggestion));
+															await submitHandler(suggestion, { noteContext: withSelectedText('') });
 														}}
 													>
 														<span class="min-w-0 truncate">{suggestion}</span>
@@ -6829,10 +7033,9 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
 											if (e.detail || files.length > 0) {
 												await tick();
-												submitHandler(withSelectedText(e.detail));
+												submitHandler(e.detail, { fromComposer: true, noteContext: withSelectedText('') });
 											}
 										}}
 									/>
@@ -6911,10 +7114,9 @@
 										}
 									}}
 									on:submit={async (e) => {
-										clearDraft(getDraftChatId());
 										if (e.detail || files.length > 0) {
 											await tick();
-											submitHandler(withSelectedText(e.detail));
+											submitHandler(e.detail, { fromComposer: true, noteContext: withSelectedText('') });
 										}
 									}}
 								/>
@@ -6968,6 +7170,7 @@
 					{canOpenChatTab}
 					systemPrompt={params?.system || $settings?.system || ''}
 					contextPrompt={prompt}
+					{prepareContextPreview}
 					contextPreviewOptions={{
 						params: {
 							...$settings?.params,

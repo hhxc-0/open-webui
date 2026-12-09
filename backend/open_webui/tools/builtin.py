@@ -3091,6 +3091,10 @@ async def view_file(
     max_chars = min(max(max_chars, 1), VIEW_FILE_MAX_CHARS)
     offset = max(offset, 0)
 
+    protected = getattr(__request__.state, 'prompt_filter_file_copies', {})
+    if any(item.get('source') and item['source'].type == 'file' and item['source'].id == file_id for item in protected.values()):
+        return JSONCodec.dumps({'error': 'Use the filtered text provided with the request.'})
+
     try:
         from open_webui.models.files import Files
 

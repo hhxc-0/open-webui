@@ -394,7 +394,7 @@ export const generateOpenAIChatCompletion = async (
 			return res.json();
 		})
 		.catch((err) => {
-			error = getErrorMessage(err);
+			error = err?.detail?.code === 'prompt_filter_delta_stale' ? err.detail : getErrorMessage(err);
 			return null;
 		});
 

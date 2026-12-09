@@ -4,6 +4,11 @@
 	import { toast } from 'svelte-sonner';
 	import { copyToClipboard } from '$lib/utils';
 	import { equalEditorJSON } from '$lib/utils/editorJson';
+	import { editorText, EditorFilterRanges, mapTextRanges } from '$lib/prompt-filters/editor';
+	import { checkDraft, filterRevision, type DraftReceipt } from '$lib/prompt-filters/draft';
+	import type { PromptFilters } from '$lib/prompt-filters/matcher';
+	import type { PromptFilterWorker } from '$lib/prompt-filters/worker';
+
 	import { mobile, voiceCall, skills, machineSkills } from '$lib/stores';
 
 	marked.use({
@@ -634,6 +639,45 @@
 
 		await tick();
 		// selectNextTemplate(state, dispatch);
+	};
+
+	const filterRanges = new EditorFilterRanges();
+	let checkedDoc: { doc: Node; receipt: DraftReceipt } | undefined;
+
+	export const checkPromptFilters = async (
+		options: PromptFilters,
+		worker: PromptFilterWorker,
+		isCurrent: () => boolean
+	): Promise<DraftReceipt | undefined> => {
+		if (!editor || editor.isDestroyed || editor.view.composing) return;
+		const doc = editor.state.doc;
+		const revision = filterRevision(options);
+		if (checkedDoc?.doc === doc && checkedDoc.receipt.revision === revision) return checkedDoc.receipt;
+		filterRanges.reset(revision);
+		const projection = editorText(doc);
+		const urls = [...projection.links.keys()];
+		const [result, ...urlResults] = await worker.scan(options, [
+			{ text: projection.text, protectedRanges: filterRanges.project(projection) },
+			...urls.map((text) => ({ text }))
+		], () => isCurrent() && editor?.state.doc === doc);
+		if (!isCurrent() || !editor || editor.isDestroyed || editor.state.doc !== doc || editor.view.composing) return;
+		const links = new Map<string, string>();
+		for (const [index, url] of urls.entries()) {
+			const matches = urlResults[index].matches ?? [];
+			// Drop a link whose address matches. Replacement text is never interpreted as a URL.
+			if (matches.length) links.set(url, '');
+		}
+		filterRanges.apply(editor, projection, result.matches ?? [], links);
+		const filteredDoc = editor.state.doc;
+		const filtered = editorText(filteredDoc);
+		const wireText = mdValue;
+		const ranges = mapTextRanges(filtered.text, wireText, filterRanges.project(filtered));
+		const receipt = wireText === filtered.text
+			? { text: wireText, revision, ranges }
+			: await checkDraft(worker, options, 'filter', wireText, { text: filtered.text, revision, ranges: filterRanges.project(filtered) });
+		if (!receipt || !isCurrent() || editor?.state.doc !== filteredDoc) return;
+		checkedDoc = { doc: filteredDoc, receipt };
+		return receipt;
 	};
 
 	export const setText = (text: string) => {

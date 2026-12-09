@@ -244,6 +244,17 @@ async def dispatch_chat_completion(
                 return response
             return {**response, 'selected_model_id': selected_model_id, 'strategy': strategy}
 
+    copies = getattr(request.state, 'prompt_filter_file_copies', {})
+    if copies and not metadata.get('task') and (
+        not metadata.get('raw_documents') or model.get('owned_by') != 'openai'
+    ):
+        from open_webui.utils.prompt_filter_files import inject_file_copies
+
+        form_data = {
+            **form_data,
+            'messages': inject_file_copies(form_data.get('messages') or [], copies),
+        }
+
     if model.get('pipe'):
         # Below does not require bypass_filter because this is the only route the uses this function and it is already bypassing the filter
         return await generate_function_chat_completion(request, form_data, user=user, models=models)

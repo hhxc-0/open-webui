@@ -139,6 +139,12 @@
 	import StatusDetails from './StatusDetails.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
 	import { machineIdOf } from '$lib/utils/machines';
+	import { FILTER_DELAY, filterPolicy, filterSettings } from '$lib/prompt-filters/matcher';
+	import { checkDraft, filterRevision, isLocalPromptCommand, type DraftReceipt } from '$lib/prompt-filters/draft';
+	import { PromptFilterWorker } from '$lib/prompt-filters/worker';
+	import { attachmentSource, checkInlineText, ensureFileDelta, inlineText, isPlainTextFile, isTextUpload, ruleDigest } from '$lib/prompt-filters/files';
+
+
 
 	const { models, temporary, getCurrentDirectory } = getChatContext();
 
@@ -259,7 +265,107 @@
 				!($_user?.permissions?.chat?.temporary_enforced ?? false)));
 
 	export let prompt = '';
+	const promptFilterWorker = new PromptFilterWorker();
+	let filterTimer: ReturnType<typeof setTimeout>;
+	let filterError = '';
+	let filterReceipt: DraftReceipt | undefined;
+	let liveCheck: { text: string; options: string; promise: Promise<DraftReceipt | undefined> } | undefined;
+
+	$: promptFilterSettings = filterSettings($settings.promptFilters);
+	$: promptFilterPolicy = filterPolicy(
+		promptFilterSettings,
+		(atSelectedModel ? [atSelectedModel.id] : selectedModels).map(
+			(id) => $models?.find((model) => model.id === id)?.prompt_filter_destination
+		)
+	);
+	$: schedulePromptFilter(prompt, promptFilterSettings, promptFilterPolicy, isComposing, chatInputElement);
+
+	function schedulePromptFilter(
+		text: string,
+		options: typeof promptFilterSettings,
+		policy: typeof promptFilterPolicy,
+		composing: boolean,
+		input: typeof chatInputElement
+	) {
+		clearTimeout(filterTimer);
+		if (!text) filterReceipt = undefined;
+		if (!text || !input || composing || policy !== 'filter' || isLocalPromptCommand(text)) {
+			filterError = '';
+			return;
+		}
+		filterTimer = setTimeout(() => {
+			void checkComposer(text, options).then(() => (filterError = ''), (error) => {
+				if (prompt === text && error?.message !== 'cancelled') filterError = error?.message ?? 'scan';
+			});
+		}, FILTER_DELAY);
+	}
+
+	function checkComposer(text: string, options: typeof promptFilterSettings) {
+		const key = filterRevision(options);
+		if (liveCheck?.text === text && liveCheck.options === key) return liveCheck.promise;
+		const input = chatInputElement;
+		const current = () => (
+			chatInputElement === input && promptFilterPolicy === 'filter' &&
+			filterRevision(promptFilterSettings) === key
+		);
+		const job = input.checkPromptFilters(options, promptFilterWorker, current).then((result) => {
+			if (result && current()) filterReceipt = result;
+			return result;
+		});
+		const pending = { text, options: key, promise: job };
+		liveCheck = pending;
+		void job.finally(() => {
+			if (liveCheck === pending) liveCheck = undefined;
+		}).catch(() => {});
+		return job;
+	}
+
+	export const checkComposerPrompt = async (text: string) => {
+		clearTimeout(filterTimer);
+		if (promptFilterPolicy !== 'filter' || text !== prompt || !chatInputElement || !text) return;
+		const checked = await checkComposer(text, promptFilterSettings);
+		if (!checked) throw new Error('changed');
+		return checked;
+	};
+
+	export const getPromptFilterReceipt = () => filterReceipt;
+
 	export let files: any[] = [];
+	const checkedAttachments = new Map<any, { revision: string; count?: number; failed?: boolean }>();
+	let attachmentChecks = new Map(checkedAttachments);
+	$: checkComposerFiles(files, promptFilterSettings, promptFilterPolicy);
+
+	function checkComposerFiles(items: any[], options: typeof promptFilterSettings, policy: typeof promptFilterPolicy) {
+		const key = filterRevision(options);
+		for (const file of checkedAttachments.keys()) {
+			if (!items.includes(file) || !options.filterTextFiles || policy !== 'filter') checkedAttachments.delete(file);
+		}
+		attachmentChecks = new Map(checkedAttachments);
+		if (!options.filterTextFiles || policy !== 'filter') return;
+		for (const file of items) {
+			if (file.status !== 'uploaded' && file.status !== undefined) continue;
+			const source = attachmentSource(file);
+			if (!source && inlineText(file) === undefined) continue;
+			if (checkedAttachments.get(file)?.revision === key) continue;
+			const check = { revision: key, count: undefined as number | undefined, failed: false };
+			checkedAttachments.set(file, check);
+			attachmentChecks = new Map(checkedAttachments);
+			void (source
+				? ensureFileDelta(localStorage.token, source, options, promptFilterWorker)
+				: checkInlineText(file, options, promptFilterWorker).then((checked) => checked?.count)
+			).then((count) => {
+				if (checkedAttachments.get(file) !== check) return;
+				check.count = count;
+				if (count === undefined) checkedAttachments.delete(file);
+				attachmentChecks = new Map(checkedAttachments);
+			}, () => {
+				if (checkedAttachments.get(file) !== check) return;
+				check.failed = true;
+				attachmentChecks = new Map(checkedAttachments);
+			});
+		}
+	}
+
 
 	export let selectedToolIds: string[] = [];
 	export let selectedSkillIds: string[] = [];
@@ -1156,6 +1262,8 @@
 	const attachedFiles = writable<any[]>([]);
 	$: attachedFiles.set(files);
 	onDestroy(() => {
+		clearTimeout(filterTimer);
+		promptFilterWorker.destroy();
 		attachedFiles.set([]);
 		if ($embed?.file?.attachedFiles === attachedFiles) embed.set(null);
 	});
@@ -1166,9 +1274,12 @@
 			return null;
 		}
 
-		const filesystemUploadMachine = getFilesystemUploadMachine();
+		const deferTextProcessing = promptFilterSettings.filterTextFiles &&
+			promptFilterSettings.rules.length > 0 && await isTextUpload(file);
+		const targetMachine = getFilesystemUploadMachine();
+		const filesystemUploadMachine = deferTextProcessing ? null : targetMachine;
 
-		if (!filesystemUploadMachine && fileUploadCapableModels.length !== selectedModelIds.length) {
+		if (!targetMachine && fileUploadCapableModels.length !== selectedModelIds.length) {
 			toast.error($i18n.t('Model(s) do not support file upload'));
 			return null;
 		}
@@ -1230,7 +1341,8 @@
 				}
 
 				// During the file upload, file content is automatically extracted.
-				const uploadedFile = await uploadFile(localStorage.token, file, metadata, process);
+				const uploadedFile = await uploadFile(localStorage.token, file, metadata, process && !deferTextProcessing);
+				if (deferTextProcessing) fileItem.prompt_filter_unindexed = true;
 
 				if (uploadedFile) {
 					console.log('File upload completed:', {
@@ -1293,6 +1405,7 @@
 				fileItem.status = 'uploaded';
 				fileItem.type = 'text';
 				fileItem.content = content;
+				fileItem.content_type = file.type;
 				fileItem.id = uuidv4(); // Temporary ID for the file
 
 				files = files;
@@ -2366,6 +2479,13 @@
 												name={file.name}
 												type={file.type}
 												size={file?.size}
+												detail={attachmentChecks.get(file)?.failed
+													? $i18n.t('settings.personal.filters.files.failed')
+													: attachmentChecks.get(file)?.count !== undefined
+														? $i18n.t('settings.personal.filters.files.count', { count: attachmentChecks.get(file)?.count })
+														: isPlainTextFile(file.name, file.content_type) && attachmentChecks.has(file)
+															? $i18n.t('settings.personal.filters.files.checking')
+															: ''}
 												loading={file.status === 'uploading'}
 												dismissible={true}
 												edit={true}
@@ -2454,6 +2574,25 @@
 															return null;
 														}
 
+														const options = filterSettings($settings.promptFilters);
+														const destination = $models?.find((model) => model.id === selectedModelIds[0])?.autocomplete_prompt_filter_destination;
+														const policy = filterPolicy(options, [destination]);
+														try {
+															// Autocomplete uses the current paragraph, not the whole document.
+															const previous = filterReceipt?.text.endsWith(text)
+																? { ...filterReceipt, text, ranges: filterReceipt.ranges
+																	.filter(({ start }) => start >= filterReceipt!.text.length - text.length)
+																	.map(({ start, end }) => ({
+																		start: start - (filterReceipt!.text.length - text.length),
+																		end: end - (filterReceipt!.text.length - text.length)
+																	})) }
+																: undefined;
+															text = (await checkDraft(promptFilterWorker, options, policy, text, previous))?.text ?? text;
+														} catch {
+															return null;
+														}
+														if (!text) return null;
+
 														const res = await generateAutoCompletion(
 															localStorage.token,
 															selectedModelIds.at(0),
@@ -2461,7 +2600,9 @@
 															history?.currentId
 																? createMessagesList(history, history.currentId)
 																: null,
-															'general'
+															'general',
+															undefined,
+															options.rules.length ? { status: policy, revision: ruleDigest(options) } : undefined
 														).catch((error) => {
 															console.log(error);
 
@@ -2602,6 +2743,11 @@
 								</div>
 							</div>
 
+							{#if filterError}
+								<p class="px-1 text-xs text-red-600 dark:text-red-400" role="status">
+									{$i18n.t('settings.personal.filters.error.scan')}
+								</p>
+							{/if}
 							<div class=" flex justify-between mt-0.5 mb-2 mx-0.5 max-w-full" dir="ltr">
 								<div class="ml-1 self-end flex items-center">
 									<InputMenu

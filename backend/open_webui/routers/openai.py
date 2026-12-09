@@ -1849,10 +1849,27 @@ async def generate_chat_completion(
         payload['tools'] = [search_tool, *existing_tools]
         metadata.pop('native_web_search', None)
 
+    if not is_responses and metadata and metadata.get('raw_documents') and not metadata.get('task'):
+        from open_webui.utils.prompt_filter_files import inject_file_copies
+
+        copies = getattr(request.state, 'prompt_filter_file_copies', {})
+        if copies:
+            payload['messages'] = inject_file_copies(payload.get('messages') or [], copies)
+
     # Raw documents bypass RAG and are attached directly to the final user turn.
     if is_responses and metadata and metadata.get('raw_documents'):
         raw_files = metadata.get('files') or []
         file_parts = []
+        if not metadata.get('task'):
+            import base64
+
+            for protected in getattr(request.state, 'prompt_filter_file_copies', {}).values():
+                encoded = base64.b64encode(protected['content']).decode('ascii')
+                file_parts.append({
+                    'type': 'input_file',
+                    'filename': protected['name'],
+                    'file_data': f'data:text/plain;base64,{encoded}',
+                })
         for file_item in raw_files:
             file_part = await _build_input_file_item(file_item, user)
             if file_part is not None:

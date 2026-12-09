@@ -1,3 +1,5 @@
+import type { DraftReceipt } from '$lib/prompt-filters/draft';
+import type { Destination, PromptFilters } from '$lib/prompt-filters/matcher';
 import {
 	CONTROL_LABELS,
 	isControlVisible,
@@ -181,7 +183,7 @@ export const visibleControls = derived(
 
 export const audioQueue = writable<AudioQueue | null>(null);
 export const chatRequestQueues: Writable<
-	Record<string, { id: string; prompt: string; files: any[]; error?: string }[]>
+	Record<string, { id: string; prompt: string; files: any[]; error?: string; filterReceipt?: DraftReceipt; noteContext?: string }[]>
 > = writable({});
 
 export type ChannelQueuedMessage = {
@@ -268,6 +270,8 @@ export interface AgentModel extends BaseModel {
 }
 
 type BaseModel = {
+	prompt_filter_destination?: Destination;
+	autocomplete_prompt_filter_destination?: Destination;
 	id: string;
 	name: string;
 	info?: ModelConfig;
@@ -324,6 +328,7 @@ type OllamaModelDetails = {
 };
 
 type Settings = {
+	promptFilters?: PromptFilters;
 	pinnedModels?: string[];
 	temporaryChatByDefault?: boolean;
 	detectArtifacts?: boolean;

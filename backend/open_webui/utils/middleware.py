@@ -2246,6 +2246,15 @@ async def process_chat_payload(request, form_data, user, metadata, model, *, pre
                             ],
                         ]
 
+    if copies := getattr(request.state, 'prompt_filter_file_copies', {}):
+        from open_webui.utils.prompt_filter_files import exclude_originals
+
+        form_data['messages'] = [
+            {**message, 'files': exclude_originals(message['files'], copies)}
+            if message.get('files') else message
+            for message in form_data.get('messages') or []
+        ]
+
     if regeneration_prompt:
         form_data['messages'].append({'role': 'user', 'content': regeneration_prompt})
 

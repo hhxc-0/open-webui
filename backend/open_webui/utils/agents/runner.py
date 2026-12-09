@@ -211,6 +211,10 @@ async def run(request, form_data, user, metadata, model):
         prompt += f'\n\n{form_data["regeneration_prompt"]}'
     if paths:
         prompt += '\n\nAttached files in this environment:\n' + '\n'.join(paths)
+    if copies := getattr(request.state, 'prompt_filter_file_copies', {}):
+        from open_webui.utils.prompt_filter_files import inject_file_copies
+
+        prompt = inject_file_copies([{'role': 'user', 'content': prompt}], copies)[0]['content']
     await convert_url_images_to_base64(form_data, user=user)
     images = [
         p['image_url']['url']

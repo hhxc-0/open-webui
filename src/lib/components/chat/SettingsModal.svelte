@@ -26,6 +26,7 @@
 	import Usage from './Settings/Usage.svelte';
 	import ArchivedChats from './Settings/ArchivedChats.svelte';
 	import Personalization from './Settings/Personalization.svelte';
+	import Filters from './Settings/Filters.svelte';
 	import Search from '../icons/Search.svelte';
 	import ChevronRight from '../icons/ChevronRight.svelte';
 	import DatabaseSettings from '../icons/DatabaseSettings.svelte';
@@ -146,6 +147,7 @@
 		connections: $i18n.t('Services'),
 		tools: $i18n.t('Services'),
 		personalization: $i18n.t('Preferences'),
+		filters: $i18n.t('Preferences'),
 		audio: $i18n.t('Preferences'),
 		data_controls: $i18n.t('Data'),
 		usage: $i18n.t('Data'),
@@ -221,6 +223,12 @@
 			titleKey: 'settings.personal.personalization.title',
 			title: $i18n.t('settings.personal.personalization.title'),
 			searchPrefixes: ['settings.personal.personalization.']
+		},
+		{
+			id: 'filters',
+			titleKey: 'settings.personal.filters.title',
+			title: $i18n.t('settings.personal.filters.title'),
+			searchPrefixes: ['settings.personal.filters.']
 		},
 		{
 			id: 'audio',
@@ -655,6 +663,17 @@
 								<Face className="size-3.5" strokeWidth="2" />
 								<span>{$i18n.t('settings.personal.personalization.title')}</span>
 							</button>
+						{:else if tabId === 'filters'}
+							<button
+								role="tab"
+								aria-controls="tab-filters"
+								aria-selected={selectedTab === 'filters'}
+								class={tabButtonClass(selectedTab === 'filters')}
+								on:click={() => selectTab('filters')}
+							>
+								<AdjustmentsHorizontal className="size-3.5" />
+								<span>{$i18n.t('settings.personal.filters.title')}</span>
+							</button>
 						{:else if tabId === 'audio'}
 							<button
 								role="tab"
@@ -835,6 +854,8 @@
 						toast.success($i18n.t('Settings saved successfully!'));
 					}}
 				/>
+			{:else if selectedTab === 'filters'}
+				<Filters {saveSettings} />
 			{:else if selectedTab === 'audio'}
 				<Audio
 					{saveSettings}

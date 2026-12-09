@@ -7,7 +7,7 @@ import weakref
 from datetime import timedelta
 from uuid import uuid4
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.utils.machines import machine_id_of
 from open_webui.models.chat_messages import ChatMessages
@@ -506,7 +506,23 @@ async def process_pending_internal_messages(
 
         request = await _build_request(source_request, user.id, internal=False)
         request.state.chat_context = chat_context
-        await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        try:
+            await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        except HTTPException as error:
+            detail = error.detail
+            if error.status_code != 409 or not isinstance(detail, dict) or detail.get('code') != 'prompt_filter_delta_stale':
+                raise
+            # Leave a retryable reply in the browser instead of a permanently active placeholder.
+            await Chats.upsert_message_to_chat_by_id_and_message_id(
+                parent_chat_id,
+                assistant_message_id,
+                {'done': True, 'error': {'content': detail['message']}},
+            )
+            await sio.emit(
+                'events',
+                {'chat_id': parent_chat_id, 'message_id': assistant_message_id, 'data': {'type': 'chat:reload'}},
+                room=f'user:{user.id}',
+            )
 
 
 async def insert_internal_message(

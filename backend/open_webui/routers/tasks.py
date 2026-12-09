@@ -484,6 +484,20 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
     if task_model_id not in models or task_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No task model configured for agent autocompletion'})
 
+    filter_status = form_data.pop('prompt_filter_status', None)
+    filter_revision = form_data.pop('prompt_filter_revision', None)
+    if filter_status is not None:
+        from open_webui.utils.prompt_filter_files import personal_prompt_filters
+        from open_webui.utils.prompt_filter_scope import SCOPE_CONFIG_KEYS, model_destination, prompt_filter_policy
+
+        filters = personal_prompt_filters(user)
+        if filters.rules:
+            config = await Config.get_many(*SCOPE_CONFIG_KEYS)
+            destination = model_destination(models.get(task_model_id), models, config)
+            policy = prompt_filter_policy(filters.model_dump(), [destination])
+            if policy == 'unknown' or filter_revision != filters.revision or (policy == 'filter' and filter_status != 'filter'):
+                raise HTTPException(409, 'Prompt filtering settings or autocomplete provider changed')
+
     log.debug('generating autocompletion using model %s for user %s', task_model_id, user.email)
 
     autocomplete_template = await Config.get('task.autocomplete.prompt_template')

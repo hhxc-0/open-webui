@@ -159,6 +159,7 @@
 	export let modelId: string | null = null;
 	export let systemPrompt = '';
 	export let contextPrompt = '';
+	export let prepareContextPreview: (text: string, modelId: string, files: any[]) => Promise<{ text: string; status?: string; revision?: string }> = async (text) => ({ text });
 	export let contextPreviewOptions: Record<string, unknown> & { files?: unknown[] } = {};
 	export let canOpenChatTab = false;
 	$: canOpenChat = $user?.role === 'admin' || $user?.role === 'user';
@@ -204,7 +205,8 @@
 	$: panelChatId = mainTabFolder && $user ? folderSessionId(mainTabFolder.id, $user.id) : chatId;
 	export let getEmbeddedDraft: (
 		text?: string,
-		files?: any[]
+		files?: any[],
+		filterReceipt?: import('$lib/prompt-filters/draft').DraftReceipt
 	) => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
 	$: if (
 		viewReady &&
@@ -1012,7 +1014,8 @@
 		kind: 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat',
 		inSplit = false,
 		text?: string,
-		files?: any[]
+		files?: any[],
+		filterReceipt?: import('$lib/prompt-filters/draft').DraftReceipt
 	) => {
 		if (!availableViews.some((view) => view.kind === kind && view.available)) return;
 		if (kind === 'artifacts') return openArtifacts(undefined, mainChatTabId, inSplit);
@@ -1022,7 +1025,7 @@
 			if (!viewReady || !viewEntry) return false;
 			const id = uuidv4();
 			if (mainTabFolder?.canEdit) {
-				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files) };
+				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files, filterReceipt) };
 			}
 			let chatNumber = 1;
 			while (tabs.tabs.some((tab) => tab.kind === 'chat' && tab.chatNumber === chatNumber))
@@ -2283,6 +2286,7 @@
 						<ContextView
 							history={chatHistory}
 							prompt={contextPrompt}
+							{prepareContextPreview}
 							{files}
 							{modelId}
 							{systemPrompt}

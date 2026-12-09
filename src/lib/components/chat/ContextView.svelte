@@ -23,6 +23,7 @@
 	export let systemPrompt = '';
 	export let previewOptions: Record<string, unknown> & { files?: unknown[] } = {};
 	export let modelId: string | null = null;
+	export let prepareContextPreview: (text: string, modelId: string, files: any[]) => Promise<{ text: string; status?: string; revision?: string }> = async (text) => ({ text });
 
 	let rawJson = false;
 	let showPreview = false;
@@ -70,21 +71,21 @@
 						meta: m.meta
 					}));
 
-			// Append pending user message
-			if (prompt?.trim()) {
-				messages.push({ role: 'user', content: prompt });
-			}
+			const pendingFiles = (files ?? []).filter((file) => file.status !== 'uploading');
+			const attachments = [...(previewOptions.files ?? []), ...pendingFiles];
+			const checked = await prepareContextPreview(prompt, modelId ?? '', attachments);
+			if (checked.text?.trim()) messages.push({ role: 'user', content: checked.text });
 
 			if (systemPrompt) {
 				messages.unshift({ role: 'system', content: systemPrompt });
 			}
 
-			const pendingFiles = (files ?? []).filter((file) => file.status !== 'uploading');
 			const body = {
 				...previewOptions,
 				model: modelId,
 				messages,
-				files: [...(previewOptions.files ?? []), ...pendingFiles]
+				files: attachments,
+				...(checked.status ? { prompt_filter_status: checked.status, prompt_filter_revision: checked.revision } : {})
 			};
 
 			previewContext = await previewChatContext(localStorage.token, body);

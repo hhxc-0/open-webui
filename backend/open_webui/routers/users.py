@@ -511,6 +511,17 @@ async def update_user_settings_by_session_user(
     ui_settings = updated_user_settings.get('ui')
 
     if isinstance(ui_settings, dict):
+        if ui_settings.get('promptFilters') is not None:
+            from pydantic import ValidationError
+            from open_webui.utils.prompt_filter_files import PromptFilterSettings
+
+            try:
+                ui_settings['promptFilters'] = PromptFilterSettings.model_validate(
+                    ui_settings['promptFilters']
+                ).model_dump(exclude_none=True)
+            except ValidationError as error:
+                raise HTTPException(422, 'Invalid prompt filter settings') from error
+
         if user.role != 'admin' and not await has_permission(
             user.id, 'settings.interface', await Config.get('user.permissions'), db=db
         ):

@@ -653,7 +653,8 @@ export const generateAutoCompletion = async (
 	prompt: string,
 	messages?: object[],
 	type: string = 'search query',
-	chat_id?: string
+	chat_id?: string,
+	promptFilter?: { status: string; revision: string }
 ) => {
 	const controller = new AbortController();
 	let error = null;
@@ -672,7 +673,8 @@ export const generateAutoCompletion = async (
 			...(messages && { messages: messages }),
 			type: type,
 			stream: false,
-			...(chat_id && { chat_id: chat_id })
+			...(chat_id && { chat_id: chat_id }),
+			...(promptFilter && { prompt_filter_status: promptFilter.status, prompt_filter_revision: promptFilter.revision })
 		})
 	})
 		.then(async (res) => {

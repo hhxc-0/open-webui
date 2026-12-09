@@ -36,6 +36,7 @@
 	export let name: string;
 	export let type: string;
 	export let size: number;
+	export let detail = '';
 
 	import DocumentPage from '../icons/DocumentPage.svelte';
 	import Database from '../icons/Database.svelte';
@@ -131,6 +132,7 @@
 
 			dispatch('click');
 		}}
+		title={detail || undefined}
 	>
 		{#if !small}
 			<div
@@ -242,6 +244,9 @@
 					</div>
 				</div>
 			</Tooltip>
+		{/if}
+		{#if detail}
+			<span class="max-w-[55%] shrink-0 truncate text-[0.625rem] text-base-500 dark:text-base-400">{detail}</span>
 		{/if}
 	</button>
 
